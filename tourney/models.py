@@ -396,6 +396,11 @@ class Player(models.Model):
             return self.nickname or self.user.username
         return self.nickname or "Guest Player"
 
+    def get_export_name(self):
+        if self.user:
+            return self.user.username
+        return self.get_display_name()
+
     def is_guest(self):
         return self.user is None
 

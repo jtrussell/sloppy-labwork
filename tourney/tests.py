@@ -4463,9 +4463,9 @@ class TournamentResultFormTestCase(TestCase):
         self.assertEqual(context_values['Tournament code'], self.tournament.code)
         self.assertEqual(context_values['Stage'], 'Main Stage')
         self.assertEqual(context_values['Round'], 1)
-        self.assertEqual(context_values['Player one'], 'Anvil')
-        self.assertEqual(context_values['Player two'], 'Beacon')
-        self.assertEqual(context_values['Winner'], 'Anvil')
+        self.assertEqual(context_values['Player one'], 'user1')
+        self.assertEqual(context_values['Player two'], 'user2')
+        self.assertEqual(context_values['Winner'], 'user1')
         self.assertEqual(context_values['Player one score'], 3)
         self.assertEqual(context_values['Player two score'], 1)
         self.assertTrue(context_values['Result recorded at'])
@@ -4548,7 +4548,7 @@ class TournamentResultFormTestCase(TestCase):
 
         response = GhostformResponse.objects.get()
         context_values = self._context_values(response)
-        self.assertEqual(context_values['Winner'], 'Beacon')
+        self.assertEqual(context_values['Winner'], 'user2')
         self.assertEqual(context_values['Player two score'], 3)
         self.assertFalse(response.is_context_removed)
 
@@ -4577,7 +4577,7 @@ class TournamentResultFormTestCase(TestCase):
         self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.beacon)
         response = GhostformResponse.objects.get()
         self.assertEqual(response.user.username, 'user1')
-        self.assertEqual(self._context_values(response)['Winner'], 'Beacon')
+        self.assertEqual(self._context_values(response)['Winner'], 'user2')
         self.assertEqual(
             GhostformAnswer.objects.get(response=response, question=self.notes_question).value,
             'Actually I won')
@@ -4682,7 +4682,7 @@ class TournamentResultFormTestCase(TestCase):
 
         response = GhostformResponse.objects.get()
         self.assertTrue(response.is_context_removed)
-        self.assertEqual(self._context_values(response)['Winner'], 'Anvil')
+        self.assertEqual(self._context_values(response)['Winner'], 'user1')
 
     def test_rereport_after_reset_creates_new_active_response(self):
         self._report('user1', {'winner': self.anvil.id, **self._answers()})
@@ -4693,8 +4693,8 @@ class TournamentResultFormTestCase(TestCase):
 
         removed_response = GhostformResponse.objects.get(is_context_removed=True)
         active_response = GhostformResponse.objects.get(is_context_removed=False)
-        self.assertEqual(self._context_values(removed_response)['Winner'], 'Anvil')
-        self.assertEqual(self._context_values(active_response)['Winner'], 'Beacon')
+        self.assertEqual(self._context_values(removed_response)['Winner'], 'user1')
+        self.assertEqual(self._context_values(active_response)['Winner'], 'user2')
 
     def test_delete_match_keeps_response_marked_removed(self):
         self._report('user1', {'winner': self.anvil.id, **self._answers()})
@@ -4752,7 +4752,7 @@ class TournamentResultFormTestCase(TestCase):
         self.assertEqual(match.result.winner, self.comet)
         self.assertEqual(response.context_key, f'tourney-match:{match.id}')
         self.assertEqual(self._context_values(response)['Round'], 2)
-        self.assertEqual(self._context_values(response)['Winner'], 'Comet')
+        self.assertEqual(self._context_values(response)['Winner'], 'user3')
 
     def test_matches_page_renders_result_form_for_player(self):
         self.client.login(username='user1', password='password')
@@ -4806,7 +4806,7 @@ class TournamentResultFormTestCase(TestCase):
         csv_rows = list(csv.reader(io.StringIO(csv_response.content.decode())))
         self.assertIn('Winner', csv_rows[0])
         self.assertIn('Linked record removed', csv_rows[0])
-        self.assertEqual(csv_rows[1][csv_rows[0].index('Winner')], 'Anvil')
+        self.assertEqual(csv_rows[1][csv_rows[0].index('Winner')], 'user1')
 
     def test_players_cannot_view_linked_form_responses(self):
         self.client.login(username='user1', password='password')
@@ -5912,8 +5912,8 @@ class MatchExportTestCase(LineupTournamentTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['Stage'], 'Main Stage')
         self.assertEqual(rows[0]['Round'], '1')
-        self.assertEqual(rows[0]['Player one'], 'Anvil')
-        self.assertEqual(rows[0]['Player two'], 'Beacon')
+        self.assertEqual(rows[0]['Player one'], 'anvil')
+        self.assertEqual(rows[0]['Player two'], 'beacon')
         self.assertEqual(rows[0]['Winner'], '')
         self.assertEqual(rows[0]['TS session'], '')
 
@@ -5923,7 +5923,7 @@ class MatchExportTestCase(LineupTournamentTestCase):
 
         row = self.export_rows()[0]
 
-        self.assertEqual(row['Winner'], 'Beacon')
+        self.assertEqual(row['Winner'], 'beacon')
         self.assertEqual(row['Player one score'], '1')
         self.assertEqual(row['Player two score'], '3')
         self.assertTrue(row['Result recorded at'])
@@ -5947,7 +5947,7 @@ class MatchExportTestCase(LineupTournamentTestCase):
 
         row = self.export_rows()[0]
 
-        self.assertEqual(row['Winner'], 'Anvil')
+        self.assertEqual(row['Winner'], 'anvil')
         self.assertEqual(row['Notes'], 'Close game')
 
     def test_export_includes_each_players_trade_secrets_picks(self):
@@ -5966,7 +5966,7 @@ class MatchExportTestCase(LineupTournamentTestCase):
         self.assertEqual(row['TS Ban (Player two)'], str(self.anvil_decks[0].id))
         self.assertEqual(row['TS Game 1 deck (Player one)'], str(self.anvil_decks[1].id))
         self.assertEqual(row['TS Game 1 deck (Player two)'], str(self.beacon_decks[1].id))
-        self.assertEqual(row['TS Game 1 winner'], 'Beacon')
+        self.assertEqual(row['TS Game 1 winner'], 'beacon')
         self.assertEqual(row['TS Game 1 score (Player one)'], '1')
         self.assertEqual(row['TS Game 1 score (Player two)'], '3')
 
@@ -5988,10 +5988,10 @@ class MatchExportTestCase(LineupTournamentTestCase):
 
         row = self.export_rows()[0]
 
-        self.assertEqual(row['Player one'], 'Beacon')
+        self.assertEqual(row['Player one'], 'beacon')
         self.assertEqual(row['TS Ban (Player one)'], str(self.anvil_decks[0].id))
         self.assertEqual(row['TS Game 1 score (Player one)'], '3')
-        self.assertEqual(row['TS Game 1 winner'], 'Beacon')
+        self.assertEqual(row['TS Game 1 winner'], 'beacon')
 
     def test_export_keeps_columns_of_sessions_from_a_replaced_template(self):
         session = self.start_session(self.match)
