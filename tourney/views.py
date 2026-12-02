@@ -13,6 +13,7 @@ from django.views.decorators.http import require_POST, require_GET, require_http
 from django.utils.html import format_html
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
+from django_htmx.http import reswap, retarget
 import json
 import re
 from urllib.parse import urlparse, parse_qs, urlencode
@@ -39,6 +40,10 @@ from .reporting import (
 from .exports import write_matches_csv
 from .lineups import build_registration_lineup_context
 from .match_sessions import get_or_create_match_session
+from .round_robin_completion import (
+    MISSING_MATCH_FIELD_NAME, create_selected_missing_matches, find_planned_missing_matches,
+    group_planned_matches_by_pod
+)
 from .session_reports import (
     TIE_WINNER_VALUE, build_player_slots, build_report_panel, can_user_report_from_session,
     choose_prefilled_values, describe_prefill_source, describe_result, does_stage_report_scores,
@@ -627,6 +632,7 @@ def tournament_detail_matches(request, tournament_code):
     grouped_matches = []
     latest_round = None
     unmatched_players = []
+    missing_match_count = 0
 
     for stage in stages:
         stage_pods = list(stage.get_pods()) if stage.has_pods() else []
@@ -694,6 +700,9 @@ def tournament_detail_matches(request, tournament_code):
         if selected_pod:
             unmatched_players = unmatched_players.filter(pod=selected_pod)
 
+        if context['is_admin']:
+            missing_match_count = len(find_planned_missing_matches(current_stage))
+
     can_add_match = False
     can_report_result = False
     show_unmatched_players = True
@@ -715,7 +724,8 @@ def tournament_detail_matches(request, tournament_code):
                 current_stage, request.user)
 
         show_unmatched_players = not (
-            is_elimination_style or is_self_scheduled)
+            is_elimination_style or is_self_scheduled
+            or pairing_strategy.supports_missing_match_completion())
 
     unmatched_players_json = json.dumps([{
         'id': sp.id,
@@ -734,6 +744,7 @@ def tournament_detail_matches(request, tournament_code):
         'latest_round': latest_round,
         'unmatched_players': unmatched_players,
         'unmatched_players_json': unmatched_players_json,
+        'missing_match_count': missing_match_count,
         'player_report_opponents_json': player_report_opponents_json,
         'can_add_match': can_add_match,
         'can_report_result': can_report_result,
@@ -1324,6 +1335,53 @@ def create_round(request, tournament_code):
     messages.success(
         request, f'Round {next_order} created successfully in {current_stage.name}!')
 
+    return redirect_to(request, get_matches_url(request, tournament))
+
+
+def render_missing_matches_dialog(request, tournament, current_stage, error_message=None):
+    planned_matches = find_planned_missing_matches(current_stage)
+    return render(request, 'tourney/partials/missing-matches-dialog.html', {
+        'tournament': tournament,
+        'pod_groups': group_planned_matches_by_pod(planned_matches),
+        'has_pods': current_stage is not None and current_stage.has_pods(),
+        'field_name': MISSING_MATCH_FIELD_NAME,
+        'error_message': error_message,
+    })
+
+
+def describe_missing_matches_outcome(created_count, skipped_count):
+    outcome = f'Added {created_count} missing match{pluralize_es(created_count)}.'
+    if skipped_count:
+        outcome += f' Skipped {skipped_count} that changed since the list was opened.'
+    return outcome
+
+
+def pluralize_es(count):
+    return '' if count == 1 else 'es'
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+@is_tournament_admin
+def missing_matches(request, tournament_code):
+    tournament = get_object_or_404(Tournament, code=tournament_code)
+    current_stage = tournament.get_current_stage()
+
+    if request.method == 'GET':
+        return render_missing_matches_dialog(request, tournament, current_stage)
+
+    selected_keys = request.POST.getlist(MISSING_MATCH_FIELD_NAME)
+    if not selected_keys:
+        response = render_missing_matches_dialog(
+            request, tournament, current_stage, error_message='Select at least one match to add.')
+        return reswap(retarget(response, '#dialog'), 'innerHTML')
+
+    created_count, skipped_count = create_selected_missing_matches(
+        current_stage, selected_keys, request.user)
+    if created_count:
+        messages.success(request, describe_missing_matches_outcome(created_count, skipped_count))
+    else:
+        messages.error(request, 'The selected matches changed since the list was opened. Nothing was added.')
     return redirect_to(request, get_matches_url(request, tournament))
 
 

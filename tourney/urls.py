@@ -50,6 +50,8 @@ urlpatterns = [
          views.player_lineup, name='tourney-player-lineup'),
     path('<str:tournament_code>/round/create/',
          views.create_round, name='tourney-create-round'),
+    path('<str:tournament_code>/round/missing-matches/',
+         views.missing_matches, name='tourney-missing-matches'),
     path('<str:tournament_code>/round/<int:round_id>/delete/',
          views.delete_round, name='tourney-delete-round'),
     path('<str:tournament_code>/stage/prepare/',

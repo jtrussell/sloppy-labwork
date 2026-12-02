@@ -5,7 +5,27 @@ A round robin tournament strategy where all rounds and matches are created
 in advance, ensuring each player plays every other player exactly once.
 """
 
+from dataclasses import dataclass
+
 from .base import PairingStrategy
+
+
+@dataclass(frozen=True)
+class PlannedMatch:
+    pod: object
+    player_one: object
+    player_two: object
+    round_order: int
+    is_new_round: bool
+    bye_matches_to_replace: tuple
+
+    @property
+    def key(self):
+        return f'{self.player_one.id}-{self.player_two.id}@{self.round_order}'
+
+    @property
+    def replaces_bye(self):
+        return bool(self.bye_matches_to_replace)
 
 
 class RoundRobinScheduledPairingStrategy(PairingStrategy):
@@ -15,7 +35,8 @@ class RoundRobinScheduledPairingStrategy(PairingStrategy):
     In round robin scheduled:
     - All rounds are typically created when the first round is created
     - All matches are generated to ensure each player plays every other player once
-    - Additional rounds can be created if there are unmatched pairs remaining
+    - Missing pairs (e.g. late entries) are planned with plan_missing_matches,
+      slotted into existing rounds where possible and new rounds otherwise
     - Uses round-robin algorithm to distribute matches optimally across rounds
     """
 
@@ -162,11 +183,11 @@ class RoundRobinScheduledPairingStrategy(PairingStrategy):
                 if pairing_key not in existing_pairings:
                     remaining_pairs.append((player1, player2))
 
-        if not remaining_pairs:
-            return []
+        return self._pack_pairs_into_rounds(remaining_pairs)
 
+    def _pack_pairs_into_rounds(self, pairs):
         schedule = []
-        remaining_pairs = list(remaining_pairs)
+        remaining_pairs = list(pairs)
 
         while remaining_pairs:
             round_matches = []
@@ -211,37 +232,89 @@ class RoundRobinScheduledPairingStrategy(PairingStrategy):
         return pairings
 
     def can_create_new_round(self, stage):
-        """
-        Determine if a new round can be created by checking if there are
-        unmatched player pairs remaining.
-
-        Args:
-            stage: The tournament stage
-
-        Returns:
-            bool: True if at least two players haven't been matched together
-        """
-        current_round = stage.get_current_round()
-        if current_round is None:
-            return False
-
-        existing_pairings = self._get_existing_pairings(stage)
-
-        return any(
-            self._has_unmatched_pair(stage_players, existing_pairings)
-            for _pod, stage_players in stage.get_player_partitions()
-        )
-
-    def _has_unmatched_pair(self, stage_players, existing_pairings):
-        for i, player1 in enumerate(stage_players):
-            for player2 in stage_players[i+1:]:
-                pairing_key = tuple(sorted([player1.id, player2.id]))
-                if pairing_key not in existing_pairings:
-                    return True
         return False
+
+    def plan_missing_matches(self, stage):
+        from tourney.models import Match
+
+        round_orders = sorted(stage.rounds.values_list('order', flat=True))
+        if not round_orders:
+            return []
+
+        stage_matches = list(Match.objects.filter(round__stage=stage).select_related('round'))
+        existing_pairings = set()
+        busy_player_ids_by_round_order = {order: set() for order in round_orders}
+        bye_matches_by_round_and_player = {}
+        for match in stage_matches:
+            if match.is_bye():
+                bye_matches_by_round_and_player.setdefault(
+                    (match.round.order, match.player_one_id), []).append(match)
+                continue
+            existing_pairings.add(tuple(sorted([match.player_one_id, match.player_two_id])))
+            busy_player_ids_by_round_order[match.round.order].update(
+                [match.player_one_id, match.player_two_id])
+
+        def find_rounds_where_both_are_free(pair):
+            player_one, player_two = pair
+            return [
+                order for order in round_orders
+                if not busy_player_ids_by_round_order[order] & {player_one.id, player_two.id}
+            ]
+
+        last_round_order = round_orders[-1]
+        planned_matches = []
+        for pod, stage_players in stage.get_player_partitions():
+            missing_pairs = [
+                (player_one, player_two)
+                for index, player_one in enumerate(stage_players)
+                for player_two in stage_players[index + 1:]
+                if tuple(sorted([player_one.id, player_two.id])) not in existing_pairings
+            ]
+            missing_pairs.sort(key=lambda pair: len(find_rounds_where_both_are_free(pair)))
+
+            pod_planned_matches = []
+            pairs_without_free_round = []
+            for pair in missing_pairs:
+                free_round_orders = find_rounds_where_both_are_free(pair)
+                if not free_round_orders:
+                    pairs_without_free_round.append(pair)
+                    continue
+                round_order = free_round_orders[0]
+                player_one, player_two = pair
+                busy_player_ids_by_round_order[round_order].update([player_one.id, player_two.id])
+                pod_planned_matches.append(PlannedMatch(
+                    pod=pod,
+                    player_one=player_one,
+                    player_two=player_two,
+                    round_order=round_order,
+                    is_new_round=False,
+                    bye_matches_to_replace=tuple(
+                        bye_matches_by_round_and_player.get((round_order, player_one.id), [])
+                        + bye_matches_by_round_and_player.get((round_order, player_two.id), [])),
+                ))
+
+            new_rounds = self._pack_pairs_into_rounds(pairs_without_free_round)
+            for round_order, round_pairs in enumerate(new_rounds, start=last_round_order + 1):
+                for player_one, player_two in round_pairs:
+                    pod_planned_matches.append(PlannedMatch(
+                        pod=pod,
+                        player_one=player_one,
+                        player_two=player_two,
+                        round_order=round_order,
+                        is_new_round=True,
+                        bye_matches_to_replace=(),
+                    ))
+
+            planned_matches.extend(sorted(
+                pod_planned_matches, key=lambda planned_match: planned_match.round_order))
+
+        return planned_matches
 
     def is_self_scheduled(self):
         return False
+
+    def supports_missing_match_completion(self):
+        return True
 
     def is_elimination_style(self):
         return False

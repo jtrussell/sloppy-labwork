@@ -1,0 +1,43 @@
+{% include "components/dialog-header.html" with title="Missing matches" title_id="dialog-title" %}
+<form method="post"
+      action="{% url 'tourney:tourney-missing-matches' tournament.code %}"
+      hx-post="{% url 'tourney:tourney-missing-matches' tournament.code %}"
+      hx-disabled-elt="find button[type=submit]">
+    {% csrf_token %}
+    <div class="dialog__body stack stack--md">
+        {% if pod_groups %}
+            <p class="text-muted">Matches go into the round they'd normally belong to, replacing a bye where there is one. Matches that don't fit an earlier round get a new round.</p>
+            {% if error_message %}
+                <ul class="field__errors"><li>{{ error_message }}</li></ul>
+            {% endif %}
+            {% for pod_group in pod_groups %}
+                <fieldset class="field">
+                    {% if has_pods %}<legend class="field__label">{{ pod_group.pod.name }}</legend>{% endif %}
+                    <div class="stack stack--sm">
+                        {% for planned_match in pod_group.planned_matches %}
+                            <div class="field field--check">
+                                <input type="checkbox"
+                                       name="{{ field_name }}"
+                                       value="{{ planned_match.key }}"
+                                       id="missing-match-{{ planned_match.player_one.id }}-{{ planned_match.player_two.id }}"
+                                       aria-describedby="missing-match-{{ planned_match.player_one.id }}-{{ planned_match.player_two.id }}-help"
+                                       checked>
+                                <label class="field__label" for="missing-match-{{ planned_match.player_one.id }}-{{ planned_match.player_two.id }}">{{ planned_match.player_one.player.get_display_name }} vs {{ planned_match.player_two.player.get_display_name }}</label>
+                                <div class="field__help" id="missing-match-{{ planned_match.player_one.id }}-{{ planned_match.player_two.id }}-help">
+                                    Round {{ planned_match.round_order }}{% if planned_match.replaces_bye %} · replaces bye{% endif %}
+                                    {% if planned_match.is_new_round %}<span class="badge badge--small badge--info">New round</span>{% endif %}
+                                </div>
+                            </div>
+                        {% endfor %}
+                    </div>
+                </fieldset>
+            {% endfor %}
+        {% else %}
+            <p>The round robin is complete. There are no missing matches to add.</p>
+        {% endif %}
+    </div>
+    <div class="dialog__footer">
+        <button type="button" class="button" data-dialog-close>Cancel</button>
+        {% if pod_groups %}<button type="submit" class="button button-primary">Add matches</button>{% endif %}
+    </div>
+</form>
