@@ -6,6 +6,7 @@ import logging
 import uuid
 from datetime import date, timedelta
 from unittest.mock import patch
+from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.contrib.auth.models import User
@@ -30,6 +31,7 @@ from .forms import (
     TIES_NOT_ALLOWED_MESSAGE
 )
 from .result_forms import RESULT_FORM_INLINE_ERROR_MESSAGE
+from .round_robin_completion import apply_round_repack, create_selected_missing_matches
 from .session_reports import summarize_session_outcome
 from decks.models import Deck
 from ghostform.models import (
@@ -4267,6 +4269,97 @@ class RoundRobinMissingMatchesTestCase(PodTestMixin, TestCase):
 
         self.assertEqual(response.context['missing_match_count'], 0)
         self.assertTrue(response.context['show_unmatched_players'])
+
+
+class RoundRobinRepackTestCase(PodTestMixin, TestCase):
+    def _start_stage(self, player_count, pod_names=()):
+        self.tournament, self.stage, self.stage_players = self._create_stage_with_guest_players(
+            player_count, pod_names=pod_names, pairing_strategy='round_robin_scheduled')
+        self._pair_round(self.stage, 1)
+
+    def _add_late_entry_with_missing_matches(self, pod=None):
+        player = Player.objects.create(tournament=self.tournament, nickname='Late Entry')
+        late_entry = StagePlayer.objects.create(
+            player=player, stage=self.stage, seed=self.stage.stage_players.count() + 1, pod=pod)
+        planned_matches = self.stage.get_pairing_strategy().plan_missing_matches(self.stage)
+        create_selected_missing_matches(
+            self.stage, [planned_match.key for planned_match in planned_matches], None)
+        return late_entry
+
+    def _plan_repack(self):
+        return self.stage.get_pairing_strategy().plan_round_repack(self.stage)
+
+    def _match_rounds(self):
+        return dict(Match.objects.filter(round__stage=self.stage).values_list('id', 'round__order'))
+
+    def _assert_each_player_plays_once_per_round(self):
+        for round_obj in self.stage.rounds.all():
+            player_ids = [
+                player_id for match in round_obj.matches.all()
+                for player_id in (match.player_one_id, match.player_two_id) if player_id]
+            self.assertEqual(len(player_ids), len(set(player_ids)), f'{round_obj} double books a player')
+
+    def test_complete_round_robin_has_nothing_to_repack(self):
+        self._start_stage(5)
+
+        self.assertIsNone(self._plan_repack())
+
+    def test_late_entry_rounds_are_packed_into_a_full_round_robin_schedule(self):
+        self._start_stage(4)
+        late_entry = self._add_late_entry_with_missing_matches()
+        reported_match = Match.objects.filter(round__stage=self.stage, player_two=late_entry).last()
+        MatchResult.objects.create(match=reported_match, winner=late_entry, player_one_score=1, player_two_score=3)
+        match_ids_before = set(self._match_rounds())
+        self.assertEqual(self.stage.rounds.count(), 7)
+
+        apply_round_repack(self.stage, self._plan_repack())
+
+        self.assertEqual(list(self.stage.rounds.values_list('order', flat=True)), [1, 2, 3, 4, 5])
+        self.assertEqual(set(self._match_rounds()), match_ids_before)
+        self._assert_each_player_plays_once_per_round()
+        reported_match.refresh_from_db()
+        self.assertEqual(
+            (reported_match.player_two, reported_match.result.winner, reported_match.result.player_two_score),
+            (late_entry, late_entry, 3))
+        self.assertIsNone(self._plan_repack())
+
+    def test_repack_keeps_matches_in_their_current_round_where_possible(self):
+        self._start_stage(4)
+        original_match_rounds = self._match_rounds()
+        self._add_late_entry_with_missing_matches()
+
+        repack_plan = self._plan_repack()
+
+        moved_match_ids = {move.match.id for move in repack_plan.moves}
+        unmoved_original_count = len(set(original_match_rounds) - moved_match_ids)
+        self.assertGreaterEqual(unmoved_original_count, 2)
+
+    def test_repack_with_pods_keeps_pods_apart_and_packs_to_the_largest_pod(self):
+        self._start_stage(8, pod_names=('Pod A', 'Pod B'))
+        pod_a = self.stage.pods.get(name='Pod A')
+        self._add_late_entry_with_missing_matches(pod=pod_a)
+        self.assertGreater(self.stage.rounds.count(), 5)
+
+        apply_round_repack(self.stage, self._plan_repack())
+
+        self.assertEqual(self.stage.rounds.count(), 5)
+        self._assert_no_cross_pod_matches(self.stage)
+        self._assert_each_player_plays_once_per_round()
+        self.assertEqual(Match.objects.filter(round__stage=self.stage, player_two__isnull=False).count(), 10 + 6)
+
+    def test_command_dry_run_changes_nothing_and_real_run_repacks(self):
+        self._start_stage(4)
+        self._add_late_entry_with_missing_matches()
+        match_rounds_before = self._match_rounds()
+
+        call_command('repack_round_robin_rounds', self.tournament.code, '--dry-run', stdout=io.StringIO())
+        self.assertEqual(self._match_rounds(), match_rounds_before)
+        self.assertEqual(self.stage.rounds.count(), 7)
+
+        output = io.StringIO()
+        call_command('repack_round_robin_rounds', self.tournament.code, stdout=output)
+        self.assertIn('7 rounds -> 5 rounds', output.getvalue())
+        self.assertEqual(self.stage.rounds.count(), 5)
 
 
 @override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)

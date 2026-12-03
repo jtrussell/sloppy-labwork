@@ -28,6 +28,20 @@ class PlannedMatch:
         return bool(self.bye_matches_to_replace)
 
 
+@dataclass(frozen=True)
+class MatchRoundMove:
+    match: object
+    from_round: object
+    to_round: object
+
+
+@dataclass(frozen=True)
+class RoundRepackPlan:
+    kept_rounds: tuple
+    removed_rounds: tuple
+    moves: tuple
+
+
 class RoundRobinScheduledPairingStrategy(PairingStrategy):
     """
     Round robin scheduled pairing strategy implementation.
@@ -309,6 +323,111 @@ class RoundRobinScheduledPairingStrategy(PairingStrategy):
                 pod_planned_matches, key=lambda planned_match: planned_match.round_order))
 
         return planned_matches
+
+    def plan_round_repack(self, stage):
+        from tourney.models import Match
+
+        rounds = list(stage.rounds.order_by('order'))
+        stage_matches = list(Match.objects.filter(round__stage=stage).select_related(
+            'round', 'player_one__player', 'player_two__player').order_by('round__order', 'id'))
+        if not stage_matches:
+            return None
+
+        slot_by_match_id = {}
+        unscheduled_matches = []
+        for pod_matches in self._group_matches_by_shared_pod(stage_matches, unscheduled_matches):
+            circle_round_groups = self._group_matches_by_circle_round(pod_matches, unscheduled_matches)
+            slots_by_group_index = self._align_groups_with_current_rounds(circle_round_groups, rounds)
+            for group_index, group_matches in enumerate(circle_round_groups):
+                for match in group_matches:
+                    slot_by_match_id[match.id] = slots_by_group_index[group_index]
+
+        busy_player_ids_by_slot = {}
+        for match in stage_matches:
+            if match.id in slot_by_match_id:
+                busy_player_ids_by_slot.setdefault(
+                    slot_by_match_id[match.id], set()).update(self._match_player_ids(match))
+        for match in unscheduled_matches:
+            match_player_ids = self._match_player_ids(match)
+            slot = 0
+            while busy_player_ids_by_slot.get(slot, set()) & match_player_ids:
+                slot += 1
+            busy_player_ids_by_slot.setdefault(slot, set()).update(match_player_ids)
+            slot_by_match_id[match.id] = slot
+
+        packed_round_count = max(slot_by_match_id.values()) + 1
+        if packed_round_count >= len(rounds):
+            return None
+
+        kept_rounds = rounds[:packed_round_count]
+        moves = tuple(
+            MatchRoundMove(match=match, from_round=match.round, to_round=kept_rounds[slot_by_match_id[match.id]])
+            for match in stage_matches
+            if kept_rounds[slot_by_match_id[match.id]].id != match.round_id
+        )
+        return RoundRepackPlan(
+            kept_rounds=tuple(kept_rounds),
+            removed_rounds=tuple(rounds[packed_round_count:]),
+            moves=moves,
+        )
+
+    def _match_player_ids(self, match):
+        return {match.player_one_id, match.player_two_id} - {None}
+
+    def _group_matches_by_shared_pod(self, matches, unscheduled_matches):
+        matches_by_pod_id = {}
+        for match in matches:
+            if match.player_two and match.player_two.pod_id != match.player_one.pod_id:
+                unscheduled_matches.append(match)
+                continue
+            matches_by_pod_id.setdefault(match.player_one.pod_id, []).append(match)
+        return list(matches_by_pod_id.values())
+
+    def _group_matches_by_circle_round(self, pod_matches, unscheduled_matches):
+        pod_players = sorted(
+            {player.id: player for match in pod_matches
+             for player in (match.player_one, match.player_two) if player}.values(),
+            key=lambda player: (player.seed, player.id))
+        circle_round_by_seat = {}
+        for circle_round, round_pairs in enumerate(self._generate_round_robin_schedule(pod_players)):
+            for player_one, player_two in round_pairs:
+                circle_round_by_seat[frozenset(
+                    {player_one.id, player_two.id if player_two else None})] = circle_round
+
+        matches_by_circle_round = {}
+        claimed_seats = set()
+        for match in pod_matches:
+            seat = frozenset({match.player_one_id, match.player_two_id})
+            if seat in claimed_seats or seat not in circle_round_by_seat:
+                unscheduled_matches.append(match)
+                continue
+            claimed_seats.add(seat)
+            matches_by_circle_round.setdefault(circle_round_by_seat[seat], []).append(match)
+        return [matches_by_circle_round[circle_round] for circle_round in sorted(matches_by_circle_round)]
+
+    def _align_groups_with_current_rounds(self, circle_round_groups, rounds):
+        slot_count = len(circle_round_groups)
+        candidate_placements = sorted(
+            (
+                (-sum(1 for match in group_matches if match.round_id == rounds[slot].id), group_index, slot)
+                for group_index, group_matches in enumerate(circle_round_groups)
+                for slot in range(min(slot_count, len(rounds)))
+            ),
+        )
+        slots_by_group_index = {}
+        taken_slots = set()
+        for negative_overlap, group_index, slot in candidate_placements:
+            if negative_overlap == 0:
+                break
+            if group_index in slots_by_group_index or slot in taken_slots:
+                continue
+            slots_by_group_index[group_index] = slot
+            taken_slots.add(slot)
+        open_slots = iter(slot for slot in range(slot_count) if slot not in taken_slots)
+        for group_index in range(slot_count):
+            if group_index not in slots_by_group_index:
+                slots_by_group_index[group_index] = next(open_slots)
+        return slots_by_group_index
 
     def is_self_scheduled(self):
         return False
