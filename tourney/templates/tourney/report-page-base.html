@@ -1,0 +1,20 @@
+{% extends "tourney/_base.html" %}
+{% load static %}
+
+{% block head_title %}Report result · {{ tournament.name }}{% endblock %}
+
+{% block extra_head %}
+  {{ block.super }}
+  <link rel="stylesheet" href="{% static 'tourney/report-dialog.css' %}">
+  <link rel="stylesheet" href="{% static 'ghostform/main.css' %}">
+{% endblock %}
+
+{% block content %}
+<header class="page-header">
+    <a href="{{ matches_url }}" class="back-link">Matches</a>
+    <h1>Report result</h1>
+    <div class="subheading">{% block report_context %}{% endblock %}</div>
+</header>
+
+{% block report_body %}{% endblock %}
+{% endblock %}

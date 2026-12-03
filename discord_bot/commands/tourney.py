@@ -1,5 +1,4 @@
 from django.core.exceptions import PermissionDenied
-from django.db.models import Q
 from ghostform.hooks import DEFAULT_RESPONSE_FORM_PREFIX
 from ghostform.models import Question, TEXT_ANSWER_MAX_LENGTH
 from tourney.models import Match, Player, Stage, Tournament
@@ -7,10 +6,18 @@ from tourney.reporting import (
     ReportError,
     report_paired_match_result,
     report_self_scheduled_match_result,
+    describe_pending_match,
+    find_available_opponents,
+    find_current_round_match,
+    find_opponent_in,
+    find_pending_matches,
     BYE_CANNOT_BE_REPORTED_MESSAGE,
     MATCH_ALREADY_REPORTED_MESSAGE,
     NO_ACTIVE_ROUND_MESSAGE,
     NO_ACTIVE_STAGE_MESSAGE,
+    NO_MATCH_MESSAGE,
+    NO_OPPONENTS_MESSAGE,
+    NO_PENDING_MATCHES_MESSAGE,
     NOT_A_STAGE_PARTICIPANT_MESSAGE,
     SELF_REPORTED_WINNER_ME,
     SELF_REPORTED_WINNER_THEM,
@@ -72,9 +79,6 @@ DECK_LINK_PLACEHOLDER = 'https://decksofkeyforge.com/decks/...'
 NO_OPEN_TOURNAMENTS_MESSAGE = 'You aren\'t an active player in any open tournaments.'
 CHOOSE_TOURNAMENT_MESSAGE = 'You\'re playing in more than one open tournament. Pick one with the `tournament` option.'
 TOURNAMENT_NOT_FOUND_MESSAGE = 'I couldn\'t find an open tournament you\'re playing in by that name.'
-NO_MATCH_MESSAGE = 'You don\'t have a match in the current round.'
-NO_PENDING_MATCHES_MESSAGE = 'You don\'t have any unreported matches in this stage.'
-NO_OPPONENTS_MESSAGE = 'There\'s no one left in your pod to report a match against this round.'
 MATCH_NOT_FOUND_MESSAGE = 'I couldn\'t find that match anymore.'
 NOT_ALLOWED_MESSAGE = 'You aren\'t allowed to report that match.'
 REPORT_FAILED_INTRO = 'I couldn\'t save that result:'
@@ -136,9 +140,9 @@ def find_reportable_tournaments(user):
 
 
 def report_on_site_response(tournament):
-    matches_url = absolute_url('tourney:tourney-detail-matches', tournament.code)
+    report_url = absolute_url('tourney:tourney-report', tournament.code)
     return ephemeral_message(
-        TOO_BIG_FOR_DISCORD_MESSAGE, [action_row(link_button(matches_url, REPORT_ON_SITE_LABEL))])
+        TOO_BIG_FOR_DISCORD_MESSAGE, [action_row(link_button(report_url, REPORT_ON_SITE_LABEL))])
 
 
 def wrap_in_label(text, component, description=''):
@@ -237,16 +241,6 @@ def build_paired_report_modal(match, user):
         stage.tournament, user, build_custom_id(REPORT_PAIRED_MATCH_ACTION, match.id), result_components)
 
 
-def find_available_opponents(stage, current_round, reporter):
-    already_played_ids = set()
-    for played_match in current_round.matches.filter(Q(player_one=reporter) | Q(player_two=reporter)):
-        already_played_ids.update([played_match.player_one_id, played_match.player_two_id])
-    candidates = stage.stage_players.filter(
-        player__status=Player.PlayerStatus.ACTIVE
-    ).exclude(id=reporter.id).exclude(id__in=already_played_ids).select_related('player__user')
-    return [candidate for candidate in candidates if reporter.is_in_same_pod_as(candidate)]
-
-
 def build_self_scheduled_report_modal(tournament, stage, current_round, reporter, user):
     opponents = find_available_opponents(stage, current_round, reporter)
     if not opponents:
@@ -271,23 +265,6 @@ def build_self_scheduled_report_modal(tournament, stage, current_round, reporter
         stage, FIELD_MY_SCORE, 'Your score', FIELD_THEIR_SCORE, 'Your opponent\'s score')
     return build_report_modal(
         tournament, user, build_custom_id(REPORT_SELF_SCHEDULED_ACTION, tournament.code), result_components)
-
-
-def find_pending_matches(stage, reporter):
-    return list(Match.objects.filter(
-        Q(player_one=reporter) | Q(player_two=reporter),
-        round__stage=stage,
-        player_two__isnull=False,
-        result__isnull=True,
-    ).select_related('round', 'player_one__player', 'player_two__player').order_by('round__order', 'id'))
-
-
-def find_opponent_in(match, reporter):
-    return match.player_two if match.player_one_id == reporter.id else match.player_one
-
-
-def describe_pending_match(match, reporter):
-    return f'{get_display_name(find_opponent_in(match, reporter))} · Round {match.round.order}'
 
 
 def build_pending_match_report_modal(tournament, stage, reporter, pending_matches, user):
@@ -338,7 +315,7 @@ def open_report(tournament, user):
         return open_pending_match_report(tournament, stage, reporter, user)
     if pairing_strategy.is_self_scheduled():
         return build_self_scheduled_report_modal(tournament, stage, current_round, reporter, user)
-    match = current_round.matches.filter(Q(player_one=reporter) | Q(player_two=reporter)).first()
+    match = find_current_round_match(current_round, reporter)
     if match is None:
         return ephemeral_message(NO_MATCH_MESSAGE)
     return build_paired_report_modal(match, user)

@@ -537,7 +537,18 @@ class TourneyReportCommandTest(TestCase):
         response = self.report()
         self.assertEqual(response['data']['content'], tourney.TOO_BIG_FOR_DISCORD_MESSAGE)
         link_button = response['data']['components'][0]['components'][0]
-        self.assertIn(self.tournament.code, link_button['url'])
+        self.assertTrue(link_button['url'].endswith(reverse('tourney:tourney-report', args=[self.tournament.code])))
+
+    def test_round_robin_form_too_big_for_a_modal_links_to_the_report_page(self):
+        self.use_round_robin_with_matches_across_rounds()
+        self.add_result_form(
+            ('Your deck', GhostformQuestion.AnswerType.DECK_LINK, {}),
+            ('Notes', GhostformQuestion.AnswerType.TEXT, {}),
+        )
+        response = self.report()
+        self.assertEqual(response['data']['content'], tourney.TOO_BIG_FOR_DISCORD_MESSAGE)
+        link_button = response['data']['components'][0]['components'][0]
+        self.assertTrue(link_button['url'].endswith(reverse('tourney:tourney-report', args=[self.tournament.code])))
 
     def test_self_scheduled_report_lists_pod_mates_and_posts_pod(self):
         self.stage.pairing_strategy = 'round_robin'

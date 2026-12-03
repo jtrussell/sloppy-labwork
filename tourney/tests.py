@@ -7,6 +7,7 @@ import uuid
 from datetime import date, timedelta
 from unittest.mock import patch
 from django.core.management import call_command
+from django.contrib.messages import get_messages
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.contrib.auth.models import User
@@ -24,7 +25,9 @@ from .models import (
 from pmc.models import Event, EventResult, Playgroup, PlaygroupEvent, PlaygroupMember
 from .reporting import (
     ReportError, describe_winner, report_paired_match_result, report_self_scheduled_match_result,
-    RESULT_LOCKED_MESSAGE, INVALID_WINNER_MESSAGE
+    RESULT_LOCKED_MESSAGE, INVALID_WINNER_MESSAGE, BYE_CANNOT_BE_REPORTED_MESSAGE, NO_ACTIVE_ROUND_MESSAGE,
+    NO_OPPONENTS_MESSAGE, NO_PENDING_MATCHES_MESSAGE, NOT_A_STAGE_PARTICIPANT_MESSAGE, OPPONENT_REQUIRED_MESSAGE,
+    TOURNAMENT_CLOSED_MESSAGE
 )
 from .forms import (
     LEVEL_SCORES_MESSAGE, MISSING_BOTH_SCORES_MESSAGE, MISSING_WINNER_MESSAGE, MISSING_WINNER_OR_SCORES_MESSAGE,
@@ -6350,6 +6353,299 @@ class MatchExportTestCase(LineupTournamentTestCase):
         response = self.client.get(self._url('tourney-tournament-detail-admin'))
 
         self.assertContains(response, self._url('tourney-matches-export'))
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class ReportPageTestCase(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.result_form = GhostformForm.objects.create(
+            owner=self.owner, title='Deck Check', status=GhostformForm.Status.PUBLISHED)
+        self.deck_question = GhostformQuestion.objects.create(
+            form=self.result_form, label='Your deck', order=1, is_required=True,
+            answer_type=GhostformQuestion.AnswerType.DECK_LINK)
+        self.notes_question = GhostformQuestion.objects.create(
+            form=self.result_form, label='Notes', order=2)
+        self.tournament = Tournament.objects.create(
+            name='Report Page Night', owner=self.owner, result_form=self.result_form)
+        self.stage = Stage.objects.create(
+            tournament=self.tournament, name='Main Stage', order=1, pairing_strategy='swiss',
+            report_full_scores=Stage.SCORE_REPORTING_OPTIONAL)
+        self.stage_players = []
+        for i, nickname in enumerate(['Anvil', 'Beacon', 'Comet', 'Dynamo'], start=1):
+            user = User.objects.create_user(f'user{i}', f'user{i}@test.com', 'password')
+            player = Player.objects.create(user=user, tournament=self.tournament, nickname=nickname)
+            self.stage_players.append(StagePlayer.objects.create(player=player, stage=self.stage, seed=i))
+        self.anvil, self.beacon, self.comet, self.dynamo = self.stage_players
+        self.round = Round.objects.create(stage=self.stage, order=1)
+        self.match = Match.objects.create(round=self.round, player_one=self.anvil, player_two=self.beacon)
+        self.other_match = Match.objects.create(round=self.round, player_one=self.comet, player_two=self.dynamo)
+
+    def _login(self, username):
+        self.client.login(username=username, password='password')
+
+    def _match_form_url(self, match=None):
+        return reverse('tourney:tourney-report-match-form', args=[self.tournament.code, (match or self.match).id])
+
+    def _entry_url(self):
+        return reverse('tourney:tourney-report', args=[self.tournament.code])
+
+    def _matches_url(self):
+        return reverse('tourney:tourney-detail-matches', kwargs={'tournament_code': self.tournament.code})
+
+    def _answers(self, deck_link=MASTER_VAULT_TEST_DECK_LINK, notes=''):
+        return {
+            f'ghostform-{self.deck_question.get_field_name()}': deck_link,
+            f'ghostform-{self.notes_question.get_field_name()}': notes,
+        }
+
+    def _messages(self, response):
+        return [str(message) for message in get_messages(response.wsgi_request)]
+
+    def _use_self_scheduled_stage(self):
+        Match.objects.filter(round__stage=self.stage).delete()
+        self.stage.pairing_strategy = 'round_robin'
+        self.stage.save()
+
+    def test_match_form_requires_login(self):
+        response = self.client.get(self._match_form_url())
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse('account_login'), response['Location'])
+
+    def test_match_form_is_forbidden_to_players_outside_the_match(self):
+        self._login('user3')
+
+        self.assertEqual(self.client.get(self._match_form_url()).status_code, 403)
+
+    def test_match_form_shows_both_players_and_result_form_questions(self):
+        self._login('user1')
+
+        response = self.client.get(self._match_form_url())
+
+        self.assertContains(response, 'Report result')
+        self.assertContains(response, 'Main Stage · Round 1')
+        self.assertContains(response, f'value="{self.anvil.id}"')
+        self.assertContains(response, f'value="{self.beacon.id}"')
+        self.assertContains(response, 'Your deck')
+        self.assertContains(response, 'Submit result')
+
+    def test_match_form_reports_result_with_answers(self):
+        self._login('user1')
+
+        response = self.client.post(self._match_form_url(), {
+            'winner': self.anvil.id, 'player_one_score': '3', 'player_two_score': '1',
+            **self._answers(notes='Close game'),
+        })
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), ['Match result reported successfully!'])
+        result = MatchResult.objects.get(match=self.match)
+        self.assertEqual((result.winner, result.player_one_score, result.player_two_score), (self.anvil, 3, 1))
+        self.assertEqual(GhostformResponse.objects.get().context_key, f'tourney-match:{self.match.id}')
+
+    def test_match_form_missing_required_answer_keeps_entered_values(self):
+        self._login('user1')
+
+        response = self.client.post(self._match_form_url(), {
+            'winner': self.beacon.id, 'player_one_score': '2', **self._answers(deck_link=''),
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, RESULT_FORM_INLINE_ERROR_MESSAGE)
+        self.assertContains(response, f'value="{self.beacon.id}" class="report-player__radio" checked')
+        self.assertContains(response, 'name="player_one_score" value="2"')
+        self.assertFalse(MatchResult.objects.filter(match=self.match).exists())
+
+    def test_match_form_updates_result_during_its_round(self):
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        self._login('user2')
+
+        response = self.client.get(self._match_form_url())
+        self.assertContains(response, 'Update result')
+        self.assertContains(response, f'value="{self.anvil.id}" class="report-player__radio" checked')
+
+        response = self.client.post(self._match_form_url(), {'winner': self.beacon.id, **self._answers()})
+
+        self.assertEqual(self._messages(response), ['Match result updated successfully!'])
+        self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.beacon)
+
+    def test_locked_match_form_keeps_winner_but_saves_answers(self):
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        Round.objects.create(stage=self.stage, order=2)
+        self._login('user2')
+
+        response = self.client.get(self._match_form_url())
+        self.assertContains(response, RESULT_LOCKED_MESSAGE)
+        self.assertContains(response, 'Reported result: Anvil won')
+        self.assertNotContains(response, 'name="winner"')
+
+        self.client.post(self._match_form_url(), {'winner': self.beacon.id, **self._answers(notes='Late notes')})
+
+        self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.anvil)
+        self.assertTrue(GhostformAnswer.objects.filter(value='Late notes').exists())
+
+    def test_locked_match_form_without_questions_has_nothing_to_submit(self):
+        Tournament.objects.filter(pk=self.tournament.pk).update(result_form=None)
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        Round.objects.create(stage=self.stage, order=2)
+        self._login('user2')
+
+        response = self.client.get(self._match_form_url())
+
+        self.assertContains(response, RESULT_LOCKED_MESSAGE)
+        self.assertNotContains(response, 'class="report-form')
+        self.assertNotContains(response, 'Update result')
+
+    def test_admin_can_change_winner_after_the_round_ends(self):
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        Round.objects.create(stage=self.stage, order=2)
+        self._login('owner')
+
+        self.client.post(self._match_form_url(), {'winner': self.beacon.id})
+
+        self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.beacon)
+
+    def test_closed_tournament_sends_players_back_but_admins_can_report(self):
+        Tournament.objects.filter(pk=self.tournament.pk).update(is_closed=True)
+        self._login('user1')
+
+        response = self.client.get(self._match_form_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [TOURNAMENT_CLOSED_MESSAGE])
+        self._login('owner')
+        self.assertEqual(self.client.get(self._match_form_url()).status_code, 200)
+
+    def test_bye_match_form_sends_player_back(self):
+        bye_match = Match.objects.create(round=self.round, player_one=self.anvil)
+        self._login('user1')
+
+        response = self.client.get(self._match_form_url(bye_match))
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [BYE_CANNOT_BE_REPORTED_MESSAGE])
+
+    def test_report_page_requires_login(self):
+        response = self.client.get(self._entry_url())
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse('account_login'), response['Location'])
+
+    def test_report_page_sends_paired_player_to_their_current_match(self):
+        self._login('user2')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._match_form_url(), fetch_redirect_response=False)
+
+    def test_report_page_sends_non_participant_back_with_message(self):
+        self._login('owner')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NOT_A_STAGE_PARTICIPANT_MESSAGE])
+
+    def test_report_page_without_a_round_sends_player_back_with_message(self):
+        Round.objects.filter(stage=self.stage).delete()
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NO_ACTIVE_ROUND_MESSAGE])
+
+    def test_report_page_sends_round_robin_player_with_one_pending_match_to_it(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._match_form_url(), fetch_redirect_response=False)
+
+    def test_report_page_lists_round_robin_pending_matches_across_rounds(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        later_round = Round.objects.create(stage=self.stage, order=2)
+        later_match = Match.objects.create(round=later_round, player_one=self.comet, player_two=self.anvil)
+        reported_match = Match.objects.create(round=later_round, player_one=self.anvil, player_two=self.dynamo)
+        MatchResult.objects.create(match=reported_match, winner=self.anvil)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self._match_form_url())
+        self.assertContains(response, self._match_form_url(later_match))
+        self.assertNotContains(response, self._match_form_url(reported_match))
+        self.assertContains(response, 'vs Beacon')
+        self.assertContains(response, 'vs Comet')
+
+    def test_report_page_without_pending_round_robin_matches_sends_player_back(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NO_PENDING_MATCHES_MESSAGE])
+
+    def test_self_scheduled_report_page_lists_opponents_not_yet_played_this_round(self):
+        self._use_self_scheduled_stage()
+        Match.objects.create(round=self.round, player_one=self.anvil, player_two=self.comet)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'<option value="{self.beacon.id}">Beacon</option>', html=True)
+        self.assertContains(response, f'<option value="{self.dynamo.id}">Dynamo</option>', html=True)
+        self.assertNotContains(response, f'<option value="{self.comet.id}">')
+        self.assertContains(response, 'value="me"')
+        self.assertContains(response, 'value="them"')
+
+    def test_self_scheduled_report_page_creates_match_with_result_and_answers(self):
+        self._use_self_scheduled_stage()
+        self._login('user1')
+
+        response = self.client.post(self._entry_url(), {
+            'opponent': self.beacon.id, 'winner': 'them', 'my_score': '1', 'their_score': '3',
+            **self._answers(),
+        })
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), ['Match result submitted successfully! Winner: Beacon'])
+        match = Match.objects.get(round=self.round)
+        self.assertEqual((match.player_one, match.player_two, match.result.winner),
+                         (self.anvil, self.beacon, self.beacon))
+        self.assertTrue(GhostformResponse.objects.filter(context_key=f'tourney-match:{match.id}').exists())
+
+    def test_self_scheduled_report_page_without_opponent_keeps_entered_values(self):
+        self._use_self_scheduled_stage()
+        self._login('user1')
+
+        response = self.client.post(self._entry_url(), {'winner': 'me', 'my_score': '3', **self._answers()})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, OPPONENT_REQUIRED_MESSAGE)
+        self.assertContains(response, 'value="me" class="report-player__radio" checked')
+        self.assertContains(response, 'name="my_score" value="3"')
+        self.assertFalse(Match.objects.filter(round=self.round).exists())
+
+    def test_self_scheduled_report_page_without_opponents_sends_player_back(self):
+        self._use_self_scheduled_stage()
+        for opponent in (self.beacon, self.comet, self.dynamo):
+            Match.objects.create(round=self.round, player_one=self.anvil, player_two=opponent)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NO_OPPONENTS_MESSAGE])
 
 
 class SessionReportTestCase(LineupTournamentTestCase):

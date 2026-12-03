@@ -1,0 +1,17 @@
+{% extends "tourney/report-page-base.html" %}
+
+{% block report_context %}{{ tournament.name }} · {{ stage.name }}{% endblock %}
+
+{% block report_body %}
+<div class="readable stack stack--md">
+    <p>Pick the match you'd like to report.</p>
+    <ul class="card-list">
+        {% for pending_match in pending_matches %}
+        <li class="card card--interactive">
+            <h2 class="card__title"><a href="{% url 'tourney:tourney-report-match-form' tournament.code pending_match.match.id %}">vs {{ pending_match.opponent.player.get_display_name }}</a></h2>
+            <p class="card__meta">Round {{ pending_match.match.round.order }}</p>
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endblock %}

@@ -1,0 +1,21 @@
+{% extends "tourney/report-page-base.html" %}
+
+{% block report_context %}{{ tournament.name }} · {{ match.round.stage.name }} · Round {{ match.round.order }}{% endblock %}
+
+{% block report_body %}
+<div class="readable stack stack--lg">
+    {% if is_locked %}
+    <div class="note note--warning">Reported result: {{ reported_summary }}. {{ locked_message }}</div>
+    {% endif %}
+    {% if not is_locked or response_form %}
+    <form method="post" class="report-form stack stack--lg">
+        {% csrf_token %}
+        {% include 'tourney/partials/match-report-fields.html' %}
+        <div class="form-actions">
+            <button type="submit" class="button button-primary">{% if reported_summary %}Update result{% else %}Submit result{% endif %}</button>
+            <a href="{{ matches_url }}" class="button">Cancel</a>
+        </div>
+    </form>
+    {% endif %}
+</div>
+{% endblock %}

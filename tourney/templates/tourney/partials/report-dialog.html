@@ -1,4 +1,4 @@
-<dialog id="matchModal" class="dialog report-dialog" aria-labelledby="modalTitle"
+<dialog id="matchModal" class="dialog report-dialog report-form" aria-labelledby="modalTitle"
      data-player-report-url="{% url 'tourney:tourney-player-add-match-result' tournament.code %}"
      data-opponents="{{ player_report_opponents_json|default:"[]" }}"
      data-viewer-name="{% if player %}{{ player.get_display_name }}{% endif %}"

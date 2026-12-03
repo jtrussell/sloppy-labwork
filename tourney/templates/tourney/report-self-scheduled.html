@@ -1,0 +1,23 @@
+{% extends "tourney/report-page-base.html" %}
+
+{% block report_context %}{{ tournament.name }} · {{ stage.name }} · Round {{ current_round.order }}{% endblock %}
+
+{% block report_body %}
+<form method="post" action="{{ report_url }}" class="report-form readable stack stack--lg">
+    {% csrf_token %}
+    <div class="field">
+        <label class="field__label" for="report-opponent">Opponent<span class="field__required" aria-hidden="true">*</span></label>
+        <select id="report-opponent" name="opponent" required>
+            <option value="">Select your opponent</option>
+            {% for opponent in opponents %}
+            <option value="{{ opponent.id }}"{% if selected_opponent_id == opponent.id|stringformat:'s' %} selected{% endif %}>{{ opponent.player.get_display_name }}</option>
+            {% endfor %}
+        </select>
+    </div>
+    {% include 'tourney/partials/match-report-fields.html' %}
+    <div class="form-actions">
+        <button type="submit" class="button button-primary">Submit result</button>
+        <a href="{{ matches_url }}" class="button">Cancel</a>
+    </div>
+</form>
+{% endblock %}
