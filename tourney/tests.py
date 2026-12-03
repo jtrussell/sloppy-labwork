@@ -4678,6 +4678,16 @@ class TournamentResultFormTestCase(TestCase):
         self.assertEqual(context_values['Player two score'], 1)
         self.assertTrue(context_values['Result recorded at'])
 
+    def test_response_context_includes_pod_for_pod_matches(self):
+        pod = Pod.objects.create(stage=self.stage, name='Pod A', order=1)
+        StagePlayer.objects.filter(pk__in=[self.anvil.pk, self.beacon.pk]).update(pod=pod)
+
+        self._report('user1', {'winner': self.anvil.id, **self._answers()})
+
+        response = GhostformResponse.objects.get()
+        self.assertEqual([item['label'] for item in response.context][3:6], ['Round', 'Pod', 'Player one'])
+        self.assertEqual(self._context_values(response)['Pod'], 'Pod A')
+
     def test_failed_response_save_rolls_back_result(self):
         with patch('tourney.reporting.record_result_response', side_effect=RuntimeError('boom')):
             with self.assertRaises(RuntimeError):

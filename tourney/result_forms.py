@@ -31,11 +31,14 @@ def build_result_context(result):
     round_obj = match.round
     stage = round_obj.stage
     tournament = stage.tournament
+    pod = match.player_one.pod
+    pod_context = [('Pod', pod.name)] if pod else []
     return [
         ('Tournament', tournament.name),
         ('Tournament code', tournament.code),
         ('Stage', stage.name),
         ('Round', round_obj.order),
+        *pod_context,
         ('Player one', get_stage_player_export_name(match.player_one)),
         ('Player two', get_stage_player_export_name(match.player_two) or 'Bye'),
         ('Winner', get_stage_player_export_name(result.winner) or 'Tie'),
