@@ -4269,6 +4269,7 @@ class RoundRobinMissingMatchesTestCase(PodTestMixin, TestCase):
         self.assertTrue(response.context['show_unmatched_players'])
 
 
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
 class TournamentCopyTestCase(PodTestMixin, TestCase):
     def setUp(self):
         self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')

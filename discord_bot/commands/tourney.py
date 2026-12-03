@@ -45,10 +45,12 @@ OPTION_TOURNAMENT = 'tournament'
 
 REPORT_PAIRED_MATCH_ACTION = 'report-match'
 REPORT_SELF_SCHEDULED_ACTION = 'report-add'
+REPORT_PENDING_MATCH_ACTION = 'report-pending'
 RETRY_REPORT_ACTION = 'retry'
 
 FIELD_WINNER = 'winner'
 FIELD_OPPONENT = 'opponent'
+FIELD_PENDING_MATCH = 'match'
 FIELD_PLAYER_ONE_SCORE = 'player_one_score'
 FIELD_PLAYER_TWO_SCORE = 'player_two_score'
 FIELD_MY_SCORE = 'my_score'
@@ -71,6 +73,7 @@ NO_OPEN_TOURNAMENTS_MESSAGE = 'You aren\'t an active player in any open tourname
 CHOOSE_TOURNAMENT_MESSAGE = 'You\'re playing in more than one open tournament. Pick one with the `tournament` option.'
 TOURNAMENT_NOT_FOUND_MESSAGE = 'I couldn\'t find an open tournament you\'re playing in by that name.'
 NO_MATCH_MESSAGE = 'You don\'t have a match in the current round.'
+NO_PENDING_MATCHES_MESSAGE = 'You don\'t have any unreported matches in this stage.'
 NO_OPPONENTS_MESSAGE = 'There\'s no one left in your pod to report a match against this round.'
 MATCH_NOT_FOUND_MESSAGE = 'I couldn\'t find that match anymore.'
 NOT_ALLOWED_MESSAGE = 'You aren\'t allowed to report that match.'
@@ -80,6 +83,7 @@ REPORT_ON_SITE_LABEL = 'Report on Sloppy Labwork'
 TRY_AGAIN_LABEL = 'Try again'
 WHO_WON_LABEL = 'Who won?'
 OPPONENT_LABEL = 'Opponent'
+PENDING_MATCH_LABEL = 'Match'
 
 HELP_TEXT = (
     'Your Discord account must be linked to your Sloppy Labwork account. '
@@ -269,6 +273,56 @@ def build_self_scheduled_report_modal(tournament, stage, current_round, reporter
         tournament, user, build_custom_id(REPORT_SELF_SCHEDULED_ACTION, tournament.code), result_components)
 
 
+def find_pending_matches(stage, reporter):
+    return list(Match.objects.filter(
+        Q(player_one=reporter) | Q(player_two=reporter),
+        round__stage=stage,
+        player_two__isnull=False,
+        result__isnull=True,
+    ).select_related('round', 'player_one__player', 'player_two__player').order_by('round__order', 'id'))
+
+
+def find_opponent_in(match, reporter):
+    return match.player_two if match.player_one_id == reporter.id else match.player_one
+
+
+def describe_pending_match(match, reporter):
+    return f'{get_display_name(find_opponent_in(match, reporter))} · Round {match.round.order}'
+
+
+def build_pending_match_report_modal(tournament, stage, reporter, pending_matches, user):
+    if len(pending_matches) > MAX_SELECT_OPTIONS:
+        return report_on_site_response(tournament)
+    match_options = [
+        select_option(
+            truncate(describe_pending_match(match, reporter), MAX_SELECT_OPTION_LABEL_LENGTH), str(match.id))
+        for match in pending_matches
+    ]
+    winner_options = [
+        radio_option('I won', SELF_REPORTED_WINNER_ME),
+        radio_option('My opponent won', SELF_REPORTED_WINNER_THEM),
+    ]
+    if stage.are_ties_allowed:
+        winner_options.append(radio_option('Tie', SELF_REPORTED_WINNER_TIE))
+    result_components = [
+        wrap_in_label(PENDING_MATCH_LABEL, string_select(FIELD_PENDING_MATCH, match_options, required=True)),
+        wrap_in_label(WHO_WON_LABEL, radio_group(FIELD_WINNER, winner_options)),
+    ]
+    result_components += build_score_components(
+        stage, FIELD_MY_SCORE, 'Your score', FIELD_THEIR_SCORE, 'Your opponent\'s score')
+    return build_report_modal(
+        tournament, user, build_custom_id(REPORT_PENDING_MATCH_ACTION, tournament.code), result_components)
+
+
+def open_pending_match_report(tournament, stage, reporter, user):
+    pending_matches = find_pending_matches(stage, reporter)
+    if not pending_matches:
+        return ephemeral_message(NO_PENDING_MATCHES_MESSAGE)
+    if len(pending_matches) == 1:
+        return build_paired_report_modal(pending_matches[0], user)
+    return build_pending_match_report_modal(tournament, stage, reporter, pending_matches, user)
+
+
 def open_report(tournament, user):
     stage = tournament.get_current_stage()
     if not stage:
@@ -279,7 +333,10 @@ def open_report(tournament, user):
     reporter = stage.stage_players.filter(player__user=user).first()
     if not reporter:
         return ephemeral_message(NOT_A_STAGE_PARTICIPANT_MESSAGE)
-    if stage.get_pairing_strategy().is_self_scheduled():
+    pairing_strategy = stage.get_pairing_strategy()
+    if pairing_strategy.lets_players_report_any_pending_match():
+        return open_pending_match_report(tournament, stage, reporter, user)
+    if pairing_strategy.is_self_scheduled():
         return build_self_scheduled_report_modal(tournament, stage, current_round, reporter, user)
     match = current_round.matches.filter(Q(player_one=reporter) | Q(player_two=reporter)).first()
     if match is None:
@@ -386,6 +443,22 @@ def build_self_scheduled_result_data(submitted_values):
     }
 
 
+def build_pending_match_result_data(match, reporter, submitted_values):
+    is_reporter_player_one = match.player_one_id == reporter.id
+    winner_ids_by_choice = {
+        SELF_REPORTED_WINNER_ME: reporter.id,
+        SELF_REPORTED_WINNER_THEM: find_opponent_in(match, reporter).id,
+    }
+    winner_id = winner_ids_by_choice.get(submitted_values.get(FIELD_WINNER) or '')
+    my_score = submitted_values.get(FIELD_MY_SCORE) or ''
+    their_score = submitted_values.get(FIELD_THEIR_SCORE) or ''
+    return {
+        'winner': str(winner_id) if winner_id else '',
+        'player_one_score': my_score if is_reporter_player_one else their_score,
+        'player_two_score': their_score if is_reporter_player_one else my_score,
+    }
+
+
 def format_score(first_score, second_score):
     if first_score is None or second_score is None:
         return ''
@@ -461,9 +534,46 @@ def submit_self_scheduled_report(tournament_code, user, submitted_values):
     return save_report(tournament, report_self_scheduled_match_result, tournament, user, result_data)
 
 
+def find_submitted_pending_match(tournament, submitted_values):
+    match_ids = submitted_values.get(FIELD_PENDING_MATCH) or []
+    match_id = match_ids[0] if match_ids else ''
+    if not match_id.isdigit():
+        return None
+    return Match.objects.select_related(
+        'round__stage__tournament', 'player_one__player', 'player_two__player'
+    ).filter(id=match_id, round__stage__tournament=tournament).first()
+
+
+def find_reporter_in(match, user):
+    return next((
+        stage_player for stage_player in (match.player_one, match.player_two)
+        if stage_player is not None and stage_player.player.user_id == user.id
+    ), None)
+
+
+def submit_pending_match_report(tournament_code, user, submitted_values):
+    tournament = Tournament.objects.filter(code=tournament_code).first()
+    if tournament is None:
+        return ephemeral_message(TOURNAMENT_NOT_FOUND_MESSAGE)
+    match = find_submitted_pending_match(tournament, submitted_values)
+    if match is None:
+        return ephemeral_message(MATCH_NOT_FOUND_MESSAGE)
+    reporter = find_reporter_in(match, user)
+    if reporter is None:
+        return ephemeral_message(NOT_ALLOWED_MESSAGE)
+    if match.has_result():
+        return ephemeral_message(MATCH_ALREADY_REPORTED_MESSAGE)
+    result_data = {
+        **build_pending_match_result_data(match, reporter, submitted_values),
+        **build_question_answers(tournament, submitted_values),
+    }
+    return save_report(tournament, report_paired_match_result, match, user, result_data)
+
+
 SUBMISSION_HANDLERS = {
     REPORT_PAIRED_MATCH_ACTION: submit_paired_report,
     REPORT_SELF_SCHEDULED_ACTION: submit_self_scheduled_report,
+    REPORT_PENDING_MATCH_ACTION: submit_pending_match_report,
 }
 
 

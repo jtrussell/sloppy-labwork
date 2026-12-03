@@ -562,6 +562,72 @@ class TourneyReportCommandTest(TestCase):
         self.assertEqual(
             posted['data']['content'], '**Spring Open** · Swiss · Round 2 · North — Comet beat Anvil 3–1')
 
+    def use_round_robin_with_matches_across_rounds(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        second_round = Round.objects.create(stage=self.stage, order=2)
+        self.second_round_match = Match.objects.create(
+            round=second_round, player_one=self.comet, player_two=self.anvil)
+        third_round = Round.objects.create(stage=self.stage, order=3)
+        self.others_match = Match.objects.create(
+            round=third_round, player_one=self.beacon, player_two=self.comet)
+
+    def test_round_robin_report_lists_pending_matches_from_every_round(self):
+        self.use_round_robin_with_matches_across_rounds()
+
+        response = self.report()
+
+        self.assertEqual(response['data']['custom_id'], f'tourney:report-pending:{self.tournament.code}')
+        self.assertEqual(self.modal_custom_ids(response), ['match', 'winner', 'my_score', 'their_score'])
+        match_options = response['data']['components'][0]['component']['options']
+        self.assertEqual(
+            [(option['label'], option['value']) for option in match_options],
+            [('Beacon · Round 1', str(self.match.id)), ('Comet · Round 2', str(self.second_round_match.id))])
+
+    def test_round_robin_with_one_pending_match_opens_its_report_directly(self):
+        self.use_round_robin_with_matches_across_rounds()
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+
+        response = self.report()
+
+        self.assertEqual(response['data']['custom_id'], f'tourney:report-match:{self.second_round_match.id}')
+
+    def test_round_robin_without_pending_matches_is_told_so(self):
+        self.use_round_robin_with_matches_across_rounds()
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        MatchResult.objects.create(match=self.second_round_match, winner=self.anvil)
+
+        response = self.report()
+
+        self.assertEqual(response['data']['content'], tourney.NO_PENDING_MATCHES_MESSAGE)
+
+    def test_round_robin_submission_saves_chosen_match_from_reporters_seat(self):
+        self.use_round_robin_with_matches_across_rounds()
+
+        posted = self.submit(f'tourney:report-pending:{self.tournament.code}', [
+            labelled('match', values=[str(self.second_round_match.id)]),
+            labelled('winner', value='me'),
+            labelled('my_score', value='3'),
+            labelled('their_score', value='1'),
+        ])
+
+        result = MatchResult.objects.get(match=self.second_round_match)
+        self.assertEqual(result.winner, self.anvil)
+        self.assertEqual((result.player_one_score, result.player_two_score), (1, 3))
+        self.assertFalse(MatchResult.objects.filter(match=self.match).exists())
+        self.assertEqual(posted['data']['content'], '**Spring Open** · Swiss · Round 2 — Anvil beat Comet 3–1')
+
+    def test_round_robin_submission_for_someone_elses_match_is_refused(self):
+        self.use_round_robin_with_matches_across_rounds()
+
+        response = self.submit(f'tourney:report-pending:{self.tournament.code}', [
+            labelled('match', values=[str(self.others_match.id)]),
+            labelled('winner', value='me'),
+        ])
+
+        self.assertEqual(response['data']['content'], tourney.NOT_ALLOWED_MESSAGE)
+        self.assertFalse(MatchResult.objects.filter(match=self.others_match).exists())
+
 
 class LadderCommandTest(TestCase):
     def setUp(self):

@@ -316,5 +316,8 @@ class RoundRobinScheduledPairingStrategy(PairingStrategy):
     def supports_missing_match_completion(self):
         return True
 
+    def lets_players_report_any_pending_match(self):
+        return True
+
     def is_elimination_style(self):
         return False
