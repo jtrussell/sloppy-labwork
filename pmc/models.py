@@ -2500,17 +2500,18 @@ class Ladder(models.Model):
             if is_within_viewer_reach and entry.member_id not in defender_shields_by_member_id:
                 viewer_rematch_wait = self._describe_rematch_wait(
                     viewer_last_contact_on_by_opponent_id.get(entry.member_id))
+            has_open_challenge = entry.member_id in members_with_open_challenges
             standings.append(LadderStanding(
                 rank=index + 1,
                 entry=entry,
                 is_viewer=index == viewer_index,
                 can_be_challenged=is_within_viewer_reach and challenge_block_reason is None,
                 challenge_block_reason=challenge_block_reason,
-                has_open_challenge=entry.member_id in members_with_open_challenges,
+                has_open_challenge=has_open_challenge,
                 top_spot_description=describe_top_spot(
                     self.playgroup, entry.get_full_days_in_position()) if index == 0 else None,
                 honors=honors_by_member_id[entry.member_id],
-                defender_shield=defender_shields_by_member_id.get(entry.member_id),
+                defender_shield=None if has_open_challenge else defender_shields_by_member_id.get(entry.member_id),
                 viewer_rematch_wait=viewer_rematch_wait,
             ))
         return standings

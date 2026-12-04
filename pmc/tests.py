@@ -2427,6 +2427,16 @@ class LadderDefenderShieldTests(LadderTestBase):
         response = self.client.get(self.ladder_url('pmc-pg-ladder-detail'))
         self.assertContains(response, 'Defended against player5 today')
 
+    def test_standings_hide_the_shield_while_the_player_is_in_a_challenge(self):
+        self.ladder.open_challenge_limit = 2
+        self.ladder.save()
+        self.ladder.issue_challenge(self.player(6), self.player(4))
+        self.defend(5, 4, winner_number=4)
+        self.assertEqual(self.shielded_usernames(), self.usernames_for(4))
+        self.client.force_login(self.player(6).user)
+        response = self.client.get(self.ladder_url('pmc-pg-ladder-detail'))
+        self.assertNotContains(response, 'Defended against player5')
+
     def test_standings_show_the_rematch_wait_to_the_viewer_once_the_shield_ends(self):
         self.defend(5, 4, winner_number=4)
         self.ladder.issue_challenge(self.player(4), self.player(3))
