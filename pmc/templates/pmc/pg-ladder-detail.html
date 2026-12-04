@@ -355,6 +355,16 @@
                 </span>
               </div>
             </li>
+            {% if ladder.reach_past_busy %}
+              <li>
+                <div class="list__item">
+                  <span class="list__body">
+                    <span class="list__title">Reach past busy: {{ ladder.reach_past_busy }} more place{{ ladder.reach_past_busy|pluralize }}</span>
+                    <span class="muted text-sm">When nobody within {{ ladder.challenge_range }} place{{ ladder.challenge_range|pluralize }} of you can be challenged, you can challenge the nearest player up to {{ ladder.reach_past_busy }} place{{ ladder.reach_past_busy|pluralize }} further up who can.</span>
+                  </span>
+                </div>
+              </li>
+            {% endif %}
             <li>
               <div class="list__item">
                 <span class="list__body">

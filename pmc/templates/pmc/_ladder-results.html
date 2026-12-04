@@ -20,7 +20,7 @@
                 {{ result.winner }} beat {{ result.get_loser }}
               {% endif %}
               <ul class="meta">
-                {% if not challenge.was_issued %}<li>Played without a challenge</li>{% endif %}
+                {% if challenge.was_issued %}<li>{{ challenge.challenger }} challenged</li>{% else %}<li>Played without a challenge</li>{% endif %}
                 {% if result.is_voided %}<li>Voided</li>{% endif %}
                 <li class="table__narrow">{{ challenge.resolved_on|date:"SHORT_DATE_FORMAT" }}</li>
               </ul>

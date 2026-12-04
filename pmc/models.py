@@ -2293,6 +2293,10 @@ class Ladder(models.Model):
     challenge_range = models.PositiveSmallIntegerField(
         default=3, validators=[MinValueValidator(1)],
         help_text=_('How many places above themselves a player may challenge.'))
+    reach_past_busy = models.PositiveSmallIntegerField(
+        default=0,
+        verbose_name=_('Reach past busy'),
+        help_text=_("Extra places above a player's reach. When nobody within reach can be challenged, they may challenge the nearest player in these places who can. 0 turns this off."))
     open_challenge_limit = models.PositiveSmallIntegerField(
         default=1, validators=[MinValueValidator(1)],
         help_text=_('The most open challenges a player may be part of at once, issued or received.'))
@@ -2396,7 +2400,7 @@ class Ladder(models.Model):
     def get_challenge_ineligibility_reason(self, challenger, defender):
         entries = self.get_ordered_entries()
         return self._challenge_ineligibility_reason(
-            [entry.member_id for entry in entries],
+            entries,
             list(self.get_open_challenges()),
             self._get_last_contact_on_by_opponent_id(challenger),
             self.get_defender_shields_by_member_id(entries),
@@ -2483,6 +2487,11 @@ class Ladder(models.Model):
         viewer_last_contact_on_by_opponent_id = self._get_last_contact_on_by_opponent_id(
             viewer_member) if viewer_index is not None else {}
         defender_shields_by_member_id = self.get_defender_shields_by_member_id(entries)
+        reach_past_busy_defender = None
+        if self.challenges_enabled and viewer_index is not None:
+            reach_past_busy_defender = self._find_reach_past_busy_defender(
+                entries, open_challenges, viewer_last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, viewer_member)
 
         standings = []
         for index, entry in enumerate(entries):
@@ -2495,7 +2504,7 @@ class Ladder(models.Model):
             viewer_rematch_wait = None
             if is_within_viewer_reach:
                 challenge_block_reason = self._challenge_ineligibility_reason(
-                    ranked_member_ids, open_challenges, viewer_last_contact_on_by_opponent_id,
+                    entries, open_challenges, viewer_last_contact_on_by_opponent_id,
                     defender_shields_by_member_id, viewer_member, entry.member)
             if is_within_viewer_reach and entry.member_id not in defender_shields_by_member_id:
                 viewer_rematch_wait = self._describe_rematch_wait(
@@ -2505,7 +2514,9 @@ class Ladder(models.Model):
                 rank=index + 1,
                 entry=entry,
                 is_viewer=index == viewer_index,
-                can_be_challenged=is_within_viewer_reach and challenge_block_reason is None,
+                can_be_challenged=(
+                    (is_within_viewer_reach and challenge_block_reason is None)
+                    or (reach_past_busy_defender is not None and reach_past_busy_defender.pk == entry.member_id)),
                 challenge_block_reason=challenge_block_reason,
                 has_open_challenge=has_open_challenge,
                 top_spot_description=describe_top_spot(
@@ -2559,7 +2570,7 @@ class Ladder(models.Model):
     def issue_challenge(self, challenger, defender):
         with self._ordered_entries_for_update() as entries:
             reason = self._challenge_ineligibility_reason(
-                [entry.member_id for entry in entries],
+                entries,
                 list(self.get_open_challenges()),
                 self._get_last_contact_on_by_opponent_id(challenger),
                 self.get_defender_shields_by_member_id(entries),
@@ -2641,11 +2652,32 @@ class Ladder(models.Model):
         farthest_reachable_index = max(challenger_index - self.challenge_range, 0)
         for entry in entries[farthest_reachable_index:challenger_index]:
             reason = self._challenge_ineligibility_reason(
-                ranked_member_ids, open_challenges, last_contact_on_by_opponent_id,
+                entries, open_challenges, last_contact_on_by_opponent_id,
                 defender_shields_by_member_id, challenger, entry.member)
             if reason is None:
                 return entry.member
-        return None
+        return self._find_reach_past_busy_defender(
+            entries, open_challenges, last_contact_on_by_opponent_id,
+            defender_shields_by_member_id, challenger)
+
+    def _find_reach_past_busy_defender(self, entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger):
+        if self.reach_past_busy == 0:
+            return None
+        ranked_member_ids = [entry.member_id for entry in entries]
+        challenger_index = ranked_member_ids.index(challenger.pk)
+
+        def is_available(entry):
+            return self._availability_ineligibility_reason(
+                open_challenges, last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, challenger, entry.member) is None
+
+        first_beyond_reach_index = challenger_index - self.challenge_range
+        entries_within_reach = entries[max(first_beyond_reach_index, 0):challenger_index]
+        if first_beyond_reach_index <= 0 or any(is_available(entry) for entry in entries_within_reach):
+            return None
+        farthest_extra_reach_index = max(first_beyond_reach_index - self.reach_past_busy, 0)
+        entries_past_reach_nearest_first = reversed(entries[farthest_extra_reach_index:first_beyond_reach_index])
+        return next((entry.member for entry in entries_past_reach_nearest_first if is_available(entry)), None)
 
     def _create_challenge(self, entries, challenger, defender, is_from_next_available_queue=False):
         match = Match.objects.create(
@@ -2912,7 +2944,8 @@ class Ladder(models.Model):
             return len(entries)
         return min(max(rank, 1), len(entries) + 1) - 1
 
-    def _challenge_ineligibility_reason(self, ranked_member_ids, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender):
+    def _challenge_ineligibility_reason(self, entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender):
+        ranked_member_ids = [entry.member_id for entry in entries]
         if not self.challenges_enabled:
             return _('Challenges are disabled on this ladder.')
         if challenger.pk not in ranked_member_ids:
@@ -2927,9 +2960,24 @@ class Ladder(models.Model):
         if places_above_challenger < 1:
             return _('You can only challenge players ranked above you.')
         if places_above_challenger > self.challenge_range:
+            return self._beyond_reach_ineligibility_reason(
+                entries, open_challenges, last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, challenger, defender, places_above_challenger)
+        return self._availability_ineligibility_reason(
+            open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender)
+
+    def _beyond_reach_ineligibility_reason(self, entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender, places_above_challenger):
+        if places_above_challenger > self.challenge_range + self.reach_past_busy:
             return _('You can only challenge players up to %(range)s places above you.') % {
                 'range': self.challenge_range}
+        reach_past_busy_defender = self._find_reach_past_busy_defender(
+            entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger)
+        if reach_past_busy_defender is None or reach_past_busy_defender.pk != defender.pk:
+            return _('Beyond %(range)s places above you, you can only challenge the nearest available player, and only when nobody closer can be challenged.') % {
+                'range': self.challenge_range}
+        return None
 
+    def _availability_ineligibility_reason(self, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender):
         if any(challenge.match.involves(challenger) and challenge.match.involves(defender) for challenge in open_challenges):
             return _('You already have an open challenge with %(name)s.') % {'name': defender}
 

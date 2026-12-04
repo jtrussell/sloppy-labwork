@@ -371,7 +371,7 @@ class LadderForm(UniqueNameInPlaygroupForm):
 
     class Meta:
         model = Ladder
-        fields = ('name', 'description', 'challenges_enabled', 'challenge_range',
+        fields = ('name', 'description', 'challenges_enabled', 'challenge_range', 'reach_past_busy',
                   'open_challenge_limit', 'response_window_days', 'rematch_cooldown_days',
                   'next_available_enabled', 'defender_shield_enabled', 'allow_ties', 'discord_webhook_url')
         widgets = {

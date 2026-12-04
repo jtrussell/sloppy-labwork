@@ -2477,6 +2477,7 @@ class LadderDefenderShieldTests(LadderTestBase):
             'open_challenge_limit': 1,
             'response_window_days': 7,
             'rematch_cooldown_days': 1,
+            'reach_past_busy': 0,
         }
         self.client.post(self.ladder_url('pmc-pg-ladder-edit'), ladder_settings)
         self.ladder.refresh_from_db()
@@ -2484,6 +2485,151 @@ class LadderDefenderShieldTests(LadderTestBase):
         self.client.post(self.ladder_url('pmc-pg-ladder-edit'), {**ladder_settings, 'defender_shield_enabled': 'on'})
         self.ladder.refresh_from_db()
         self.assertTrue(self.ladder.defender_shield_enabled)
+
+
+@override_settings(STORAGES={
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+})
+class LadderReachPastBusyTests(LadderTestBase):
+    def setUp(self):
+        super().setUp()
+        self.ladder.challenge_range = 1
+        self.ladder.save()
+
+    def ladder_url(self, name):
+        return reverse(name, args=[self.playgroup.slug, self.ladder.pk])
+
+    def set_reach_past_busy(self, extra_places):
+        self.ladder.reach_past_busy = extra_places
+        self.ladder.save()
+
+    def challenge_reason(self, challenger_number, defender_number):
+        return self.ladder.get_challenge_ineligibility_reason(
+            self.player(challenger_number), self.player(defender_number))
+
+    def make_player_five_and_four_busy(self):
+        self.ladder.issue_challenge(self.player(5), self.player(4))
+
+    def start_rematch_cooldown(self, challenger_number, defender_number):
+        challenge = self.ladder.issue_challenge(self.player(challenger_number), self.player(defender_number))
+        self.ladder.withdraw_challenge(challenge, self.player(challenger_number).user)
+
+    def challengeable_usernames_for(self, viewer_number):
+        return [
+            standing.entry.member.user.username
+            for standing in self.ladder.get_standings_for(self.player(viewer_number))
+            if standing.can_be_challenged
+        ]
+
+    def test_off_by_default(self):
+        self.assertEqual(self.ladder.reach_past_busy, 0)
+        self.make_player_five_and_four_busy()
+        self.assertIn('You can only challenge players up to 1 places', self.challenge_reason(6, 3))
+
+    def test_nearest_available_player_past_reach_can_be_challenged_when_everyone_within_reach_is_busy(self):
+        self.set_reach_past_busy(2)
+        self.make_player_five_and_four_busy()
+        self.assertIsNone(self.challenge_reason(6, 3))
+        challenge = self.ladder.issue_challenge(self.player(6), self.player(3))
+        self.assertEqual(challenge.defender, self.player(3))
+
+    def test_players_past_the_nearest_available_one_cannot_be_challenged(self):
+        self.set_reach_past_busy(3)
+        self.make_player_five_and_four_busy()
+        self.assertIn('nearest available player', self.challenge_reason(6, 2))
+
+    def test_reach_is_limited_to_the_extra_places(self):
+        self.set_reach_past_busy(2)
+        self.make_player_five_and_four_busy()
+        self.assertIn('You can only challenge players up to 1 places', self.challenge_reason(6, 2))
+
+    def test_no_reach_past_reach_while_someone_within_reach_is_free(self):
+        self.set_reach_past_busy(2)
+        self.assertIn('nearest available player', self.challenge_reason(6, 4))
+        self.assertEqual(self.challengeable_usernames_for(6), self.usernames_for(5))
+
+    def test_rematch_cooldown_and_shield_count_as_busy(self):
+        self.set_reach_past_busy(2)
+        self.ladder.defender_shield_enabled = True
+        self.ladder.save()
+        self.start_rematch_cooldown(6, 5)
+        challenge = self.ladder.issue_challenge(self.player(5), self.player(4))
+        self.ladder.record_result(challenge, self.player(4), self.player(4).user)
+        self.assertIsNone(self.challenge_reason(6, 3))
+
+    def test_challenger_at_their_own_limit_gets_no_extra_reach(self):
+        self.set_reach_past_busy(2)
+        self.ladder.issue_challenge(self.player(6), self.player(5))
+        self.assertIsNotNone(self.challenge_reason(6, 4))
+        self.assertEqual(self.challengeable_usernames_for(6), [])
+
+    def test_standings_offer_only_the_nearest_available_player_past_reach(self):
+        self.set_reach_past_busy(3)
+        self.make_player_five_and_four_busy()
+        self.assertEqual(self.challengeable_usernames_for(6), self.usernames_for(3))
+
+    def test_next_available_challenges_past_reach_right_away(self):
+        self.enable_next_available()
+        self.set_reach_past_busy(2)
+        self.make_player_five_and_four_busy()
+        issued_challenge = self.ladder.join_next_available_queue(self.player(6))
+        self.assertEqual(issued_challenge.defender, self.player(3))
+
+    def test_next_available_matches_a_queued_player_past_reach_once_they_are_free(self):
+        self.enable_next_available()
+        self.set_reach_past_busy(1)
+        self.start_rematch_cooldown(6, 5)
+        busy_challenge = self.ladder.issue_challenge(self.player(4), self.player(3))
+        self.assertIsNone(self.ladder.join_next_available_queue(self.player(6)))
+        self.ladder.record_result(busy_challenge, self.player(3), self.player(3).user)
+        self.assertTrue(any(
+            challenge.challenger == self.player(6) and challenge.defender == self.player(4)
+            for challenge in self.ladder.get_open_challenges()))
+
+    def test_played_games_keep_the_normal_reach(self):
+        self.set_reach_past_busy(2)
+        self.make_player_five_and_four_busy()
+        with self.assertRaisesMessage(LadderRuleViolation, 'Games can only be recorded'):
+            self.ladder.record_played_result(self.player(6), self.player(3), self.player(6), self.player(6).user)
+
+    def test_rules_card_explains_the_setting(self):
+        self.client.force_login(self.player(6).user)
+        response = self.client.get(self.ladder_url('pmc-pg-ladder-detail'))
+        self.assertNotContains(response, 'Reach past busy')
+        self.set_reach_past_busy(2)
+        response = self.client.get(self.ladder_url('pmc-pg-ladder-detail'))
+        self.assertContains(response, 'Reach past busy: 2 more places')
+
+    def test_settings_form_saves_the_setting(self):
+        self.client.force_login(self.organizer.user)
+        self.client.post(self.ladder_url('pmc-pg-ladder-edit'), {
+            'name': 'Main Ladder',
+            'challenges_enabled': 'on',
+            'challenge_range': 3,
+            'reach_past_busy': 2,
+            'open_challenge_limit': 1,
+            'response_window_days': 7,
+            'rematch_cooldown_days': 1,
+        })
+        self.ladder.refresh_from_db()
+        self.assertEqual(self.ladder.reach_past_busy, 2)
+
+
+@override_settings(STORAGES={
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+})
+class LadderResultsListTests(LadderTestBase):
+    def test_results_name_the_challenger(self):
+        challenge = self.ladder.issue_challenge(self.player(5), self.player(4))
+        self.ladder.record_result(challenge, self.player(4), self.player(4).user)
+        self.ladder.record_played_result(self.player(6), self.player(3), self.player(3), self.player(6).user)
+        self.client.force_login(self.player(6).user)
+        response = self.client.get(reverse('pmc-pg-ladder-detail', args=[self.playgroup.slug, self.ladder.pk]))
+        self.assertContains(response, '<li>player5 challenged</li>', html=True)
+        self.assertNotContains(response, 'player6 challenged')
+        self.assertContains(response, 'Played without a challenge')
 
 
 class LadderNewTopPlayerTests(LadderTestBase):
@@ -3090,6 +3236,7 @@ class LadderViewTests(LadderTestBase):
             'open_challenge_limit': 1,
             'response_window_days': 7,
             'rematch_cooldown_days': 1,
+            'reach_past_busy': 0,
         })
         ladder = Ladder.objects.get(name='Second Ladder')
         self.assertRedirects(response, reverse(
@@ -3105,6 +3252,7 @@ class LadderViewTests(LadderTestBase):
             'open_challenge_limit': 1,
             'response_window_days': 7,
             'rematch_cooldown_days': 1,
+            'reach_past_busy': 0,
         })
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'already has a ladder with that name')
@@ -3142,6 +3290,7 @@ class LadderViewTests(LadderTestBase):
             'open_challenge_limit': 1,
             'response_window_days': 7,
             'rematch_cooldown_days': 1,
+            'reach_past_busy': 0,
         })
         challenge.refresh_from_db()
         self.assertEqual(challenge.status, LadderChallenge.ChallengeStatuses.VOIDED)
@@ -3163,6 +3312,7 @@ class LadderViewTests(LadderTestBase):
             'open_challenge_limit': 1,
             'response_window_days': 7,
             'rematch_cooldown_days': 1,
+            'reach_past_busy': 0,
         })
         self.ladder.refresh_from_db()
         self.assertFalse(self.ladder.next_available_enabled)
