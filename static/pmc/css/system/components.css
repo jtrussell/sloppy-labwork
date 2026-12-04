@@ -1066,8 +1066,15 @@ a.card:hover {
 }
 
 .chip__icon {
+  flex-shrink: 0;
   width: 14px;
   height: 14px;
+}
+
+.chip__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chip--primary {

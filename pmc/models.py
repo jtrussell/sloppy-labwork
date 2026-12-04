@@ -9,7 +9,8 @@ from django.utils.translation import ngettext
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.core.exceptions import ValidationError, PermissionDenied
 from django.utils import timezone
-from django.utils.timesince import timeuntil
+from django.utils.timesince import TIME_STRINGS as TIME_UNIT_STRINGS
+from django.utils.html import avoid_wrapping
 from contextlib import contextmanager
 from itertools import combinations
 from . import ladder_honors
@@ -2240,7 +2241,9 @@ class MatchResult(models.Model):
 
 LadderStanding = namedtuple('LadderStanding', [
     'rank', 'entry', 'is_viewer', 'can_be_challenged', 'challenge_block_reason', 'has_open_challenge',
-    'top_spot_description', 'honors'])
+    'top_spot_description', 'honors', 'defender_shield', 'viewer_rematch_wait'])
+
+DefenderShield = namedtuple('DefenderShield', ['defended_against', 'defended_on', 'ends_on', 'remaining'])
 
 TOP_SPOT_DESCRIPTIONS = (
     _('Champion for %(duration)s'),
@@ -2251,6 +2254,22 @@ TOP_SPOT_DESCRIPTIONS = (
     _('Lording over %(playgroup)s for %(duration)s'),
     _('Collecting tears in %(playgroup)s for %(duration)s'),
 )
+
+
+ROUNDED_TIME_UNITS = (
+    ('day', 24 * 60 * 60),
+    ('hour', 60 * 60),
+    ('minute', 60),
+)
+
+
+def describe_rounded_time_until(moment):
+    seconds_remaining = max((moment - timezone.now()).total_seconds(), 0)
+    for unit_name, unit_seconds in ROUNDED_TIME_UNITS:
+        if seconds_remaining >= unit_seconds:
+            break
+    rounded_count = max(int(seconds_remaining / unit_seconds + 0.5), 1)
+    return avoid_wrapping(TIME_UNIT_STRINGS[unit_name] % {'num': rounded_count})
 
 
 def describe_top_spot(playgroup, full_days_held):
@@ -2290,6 +2309,10 @@ class Ladder(models.Model):
         default=False,
         verbose_name=_('Allow Next Available challenges'),
         help_text=_('When enabled, players with nobody free to challenge can get in line to challenge the next player who becomes available.'))
+    defender_shield_enabled = models.BooleanField(
+        default=False,
+        verbose_name=_('Defender Shield'),
+        help_text=_('When enabled, a player who defends against a challenge cannot be challenged again for the cooldown period, or until they issue a challenge themselves. Players ranked within the challenge range of #1 are never shielded.'))
     description = models.TextField(
         default=None, null=True, blank=True,
         help_text=_('Optional. Instructions or other info for players. Markdown supported.'))
@@ -2371,13 +2394,62 @@ class Ladder(models.Model):
         )
 
     def get_challenge_ineligibility_reason(self, challenger, defender):
+        entries = self.get_ordered_entries()
         return self._challenge_ineligibility_reason(
-            [entry.member_id for entry in self.get_ordered_entries()],
+            [entry.member_id for entry in entries],
             list(self.get_open_challenges()),
             self._get_last_contact_on_by_opponent_id(challenger),
+            self.get_defender_shields_by_member_id(entries),
             challenger,
             defender,
         )
+
+    def is_exempt_from_defender_shield(self, rank):
+        return rank <= max(self.challenge_range - 1, 1)
+
+    def get_first_shieldable_rank(self):
+        return max(self.challenge_range - 1, 1) + 1
+
+    def get_defender_shields_by_member_id(self, entries):
+        if not self.challenges_enabled or not self.defender_shield_enabled or self.rematch_cooldown_days == 0:
+            return {}
+        cooldown = timedelta(days=self.rematch_cooldown_days)
+        shield_window_start = timezone.now() - cooldown
+        latest_defence_by_member_id = {}
+        for defended_challenge in self.challenges.filter(
+            status=LadderChallenge.ChallengeStatuses.COMPLETED,
+            resolved_on__gt=shield_window_start,
+        ).select_related('match__player_one__user').order_by('resolved_on', 'pk'):
+            latest_defence_by_member_id[defended_challenge.match.player_two_id] = defended_challenge
+        if not latest_defence_by_member_id:
+            return {}
+
+        latest_challenge_issued_on_by_member_id = {}
+        for challenger_id, issued_on in self.challenges.filter(
+            match__player_one_id__in=latest_defence_by_member_id.keys(),
+            issued_on__gt=shield_window_start,
+        ).exclude(
+            status=LadderChallenge.ChallengeStatuses.VOIDED
+        ).values_list('match__player_one_id', 'issued_on'):
+            latest_challenge_issued_on_by_member_id[challenger_id] = max(
+                latest_challenge_issued_on_by_member_id.get(challenger_id, issued_on), issued_on)
+
+        shields_by_member_id = {}
+        for rank, entry in enumerate(entries, start=1):
+            latest_defence = latest_defence_by_member_id.get(entry.member_id)
+            if latest_defence is None or self.is_exempt_from_defender_shield(rank):
+                continue
+            latest_challenge_issued_on = latest_challenge_issued_on_by_member_id.get(entry.member_id)
+            if latest_challenge_issued_on is not None and latest_challenge_issued_on > latest_defence.resolved_on:
+                continue
+            shield_ends_on = latest_defence.resolved_on + cooldown
+            shields_by_member_id[entry.member_id] = DefenderShield(
+                defended_against=latest_defence.match.player_one,
+                defended_on=latest_defence.resolved_on,
+                ends_on=shield_ends_on,
+                remaining=describe_rounded_time_until(shield_ends_on),
+            )
+        return shields_by_member_id
 
     def _get_last_contact_on_by_opponent_id(self, member):
         if member is None or self.rematch_cooldown_days == 0:
@@ -2410,6 +2482,7 @@ class Ladder(models.Model):
         honors_by_member_id = self.get_honors_by_member_id(entries)
         viewer_last_contact_on_by_opponent_id = self._get_last_contact_on_by_opponent_id(
             viewer_member) if viewer_index is not None else {}
+        defender_shields_by_member_id = self.get_defender_shields_by_member_id(entries)
 
         standings = []
         for index, entry in enumerate(entries):
@@ -2419,10 +2492,14 @@ class Ladder(models.Model):
                 and 0 < viewer_index - index <= self.challenge_range
             )
             challenge_block_reason = None
+            viewer_rematch_wait = None
             if is_within_viewer_reach:
                 challenge_block_reason = self._challenge_ineligibility_reason(
                     ranked_member_ids, open_challenges, viewer_last_contact_on_by_opponent_id,
-                    viewer_member, entry.member)
+                    defender_shields_by_member_id, viewer_member, entry.member)
+            if is_within_viewer_reach and entry.member_id not in defender_shields_by_member_id:
+                viewer_rematch_wait = self._describe_rematch_wait(
+                    viewer_last_contact_on_by_opponent_id.get(entry.member_id))
             standings.append(LadderStanding(
                 rank=index + 1,
                 entry=entry,
@@ -2433,6 +2510,8 @@ class Ladder(models.Model):
                 top_spot_description=describe_top_spot(
                     self.playgroup, entry.get_full_days_in_position()) if index == 0 else None,
                 honors=honors_by_member_id[entry.member_id],
+                defender_shield=defender_shields_by_member_id.get(entry.member_id),
+                viewer_rematch_wait=viewer_rematch_wait,
             ))
         return standings
 
@@ -2482,6 +2561,7 @@ class Ladder(models.Model):
                 [entry.member_id for entry in entries],
                 list(self.get_open_challenges()),
                 self._get_last_contact_on_by_opponent_id(challenger),
+                self.get_defender_shields_by_member_id(entries),
                 challenger,
                 defender,
             )
@@ -2555,11 +2635,13 @@ class Ladder(models.Model):
         ranked_member_ids = [entry.member_id for entry in entries]
         open_challenges = list(self.get_open_challenges())
         last_contact_on_by_opponent_id = self._get_last_contact_on_by_opponent_id(challenger)
+        defender_shields_by_member_id = self.get_defender_shields_by_member_id(entries)
         challenger_index = ranked_member_ids.index(challenger.pk)
         farthest_reachable_index = max(challenger_index - self.challenge_range, 0)
         for entry in entries[farthest_reachable_index:challenger_index]:
             reason = self._challenge_ineligibility_reason(
-                ranked_member_ids, open_challenges, last_contact_on_by_opponent_id, challenger, entry.member)
+                ranked_member_ids, open_challenges, last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, challenger, entry.member)
             if reason is None:
                 return entry.member
         return None
@@ -2813,6 +2895,12 @@ class Ladder(models.Model):
             return None
         return last_contact_on + timedelta(days=self.rematch_cooldown_days)
 
+    def _describe_rematch_wait(self, last_contact_on):
+        rematch_available_on = self._get_rematch_available_on(last_contact_on)
+        if rematch_available_on is None or rematch_available_on <= timezone.now():
+            return None
+        return describe_rounded_time_until(rematch_available_on)
+
     @staticmethod
     def _find_entry(entries, member):
         return next((entry for entry in entries if entry.member_id == member.pk), None)
@@ -2823,7 +2911,7 @@ class Ladder(models.Model):
             return len(entries)
         return min(max(rank, 1), len(entries) + 1) - 1
 
-    def _challenge_ineligibility_reason(self, ranked_member_ids, open_challenges, last_contact_on_by_opponent_id, challenger, defender):
+    def _challenge_ineligibility_reason(self, ranked_member_ids, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender):
         if not self.challenges_enabled:
             return _('Challenges are disabled on this ladder.')
         if challenger.pk not in ranked_member_ids:
@@ -2844,11 +2932,15 @@ class Ladder(models.Model):
         if any(challenge.match.involves(challenger) and challenge.match.involves(defender) for challenge in open_challenges):
             return _('You already have an open challenge with %(name)s.') % {'name': defender}
 
-        rematch_available_on = self._get_rematch_available_on(
-            last_contact_on_by_opponent_id.get(defender.pk))
-        if rematch_available_on is not None and rematch_available_on > timezone.now():
+        rematch_wait = self._describe_rematch_wait(last_contact_on_by_opponent_id.get(defender.pk))
+        if rematch_wait is not None:
             return _('You can challenge %(name)s again in %(time)s.') % {
-                'name': defender, 'time': timeuntil(rematch_available_on, depth=1)}
+                'name': defender, 'time': rematch_wait}
+
+        defender_shield = defender_shields_by_member_id.get(defender.pk)
+        if defender_shield is not None:
+            return _('%(name)s is shielded after defending recently. They can be challenged again in %(time)s.') % {
+                'name': defender, 'time': defender_shield.remaining}
 
         def count_open_challenges_involving(member):
             return sum(1 for challenge in open_challenges if challenge.match.involves(member))

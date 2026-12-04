@@ -282,14 +282,26 @@
                       {% if standing.has_open_challenge %}
                         <span class="player__note">In a challenge</span>
                       {% endif %}
-                      {% if standing.honors %}
+                      {% if standing.honors or standing.defender_shield or standing.viewer_rematch_wait %}
                         <span class="chip-row">
                           {% for honor in standing.honors %}
                             <span class="chip chip--primary" title="{{ honor.detail }}">
                               {% include 'pmc/_icon.html' with name=honor.icon class_name='chip__icon' %}
-                              {{ honor.name }}
+                              <span class="chip__label">{{ honor.name }}</span>
                             </span>
                           {% endfor %}
+                          {% if standing.defender_shield %}
+                            <span class="chip chip--info" title="Defended against {{ standing.defender_shield.defended_against }} {{ standing.defender_shield.defended_on|naturalday:'M j' }}. Can't be challenged for {{ standing.defender_shield.remaining }}, or until they issue a challenge.">
+                              {% include 'pmc/_icon.html' with name='shield-half' class_name='chip__icon' %}
+                              <span class="chip__label">Shielded</span>
+                            </span>
+                          {% endif %}
+                          {% if standing.viewer_rematch_wait %}
+                            <span class="chip chip--outline" title="You played {{ standing.entry.member }} recently. You can challenge them again in {{ standing.viewer_rematch_wait }}.">
+                              {% include 'pmc/_icon.html' with name='lock' class_name='chip__icon' %}
+                              <span class="chip__label">Rematch in {{ standing.viewer_rematch_wait }}</span>
+                            </span>
+                          {% endif %}
                         </span>
                       {% endif %}
                     </div>
@@ -329,6 +341,84 @@
           {% endif %}
         </div>
         {% include 'pmc/_ladder-results.html' %}
+      </section>
+
+      <section class="stack">
+        <h2>Ladder Rules</h2>
+        <ul class="card list">
+          {% if ladder.challenges_enabled %}
+            <li>
+              <div class="list__item">
+                <span class="list__body">
+                  <span class="list__title">Challenge {{ ladder.challenge_range }} up</span>
+                  <span class="muted text-sm">Challenge players up to {{ ladder.challenge_range }} place{{ ladder.challenge_range|pluralize }} above you. Win and you take their spot.</span>
+                </span>
+              </div>
+            </li>
+            <li>
+              <div class="list__item">
+                <span class="list__body">
+                  <span class="list__title">{{ ladder.open_challenge_limit }} open challenge{{ ladder.open_challenge_limit|pluralize }} at a time</span>
+                  <span class="muted text-sm">Challenges you issue and receive both count.</span>
+                </span>
+              </div>
+            </li>
+            <li>
+              <div class="list__item">
+                <span class="list__body">
+                  <span class="list__title">{{ ladder.response_window_days }} day{{ ladder.response_window_days|pluralize }} to play</span>
+                  <span class="muted text-sm">If no result is recorded in time, the challenger wins by forfeit.{% if ladder.allow_ties %} Ties are allowed.{% else %} Every game needs a winner.{% endif %}</span>
+                </span>
+              </div>
+            </li>
+            {% if ladder.rematch_cooldown_days %}
+              <li>
+                <div class="list__item">
+                  <span class="list__body">
+                    <span class="list__title">{{ ladder.rematch_cooldown_days }}-day cooldown</span>
+                    <span class="muted text-sm">After a challenge between two players is issued, withdrawn or completed, they can't challenge each other again for {{ ladder.rematch_cooldown_days }} day{{ ladder.rematch_cooldown_days|pluralize }}.</span>
+                    <span class="chip-row">
+                      <span class="chip chip--outline">{% include 'pmc/_icon.html' with name='lock' class_name='chip__icon' %}<span class="chip__label">Rematch in 1 day</span></span>
+                    </span>
+                    <span class="muted text-sm">Only you see this badge, on players you can't challenge again yet.</span>
+                  </span>
+                </div>
+              </li>
+            {% endif %}
+            {% if ladder.next_available_enabled %}
+              <li>
+                <div class="list__item">
+                  <span class="list__body">
+                    <span class="list__title">Next Available</span>
+                    <span class="muted text-sm">With nobody free to challenge, get in line to challenge the next player who becomes available.</span>
+                  </span>
+                </div>
+              </li>
+            {% endif %}
+            {% if ladder.defender_shield_enabled and ladder.rematch_cooldown_days %}
+              <li>
+                <div class="list__item">
+                  <span class="list__body">
+                    <span class="list__title">Defender Shield</span>
+                    <span class="muted text-sm">After defending against a challenge, win or lose, a player can't be challenged for {{ ladder.rematch_cooldown_days }} day{{ ladder.rematch_cooldown_days|pluralize }}, or until they issue a challenge of their own. Played games can still be recorded. Players ranked above #{{ ladder.get_first_shieldable_rank }} are never shielded.</span>
+                    <span class="chip-row">
+                      <span class="chip chip--info">{% include 'pmc/_icon.html' with name='shield-half' class_name='chip__icon' %}<span class="chip__label">Shielded</span></span>
+                    </span>
+                  </span>
+                </div>
+              </li>
+            {% endif %}
+          {% else %}
+            <li>
+              <div class="list__item">
+                <span class="list__body">
+                  <span class="list__title">Set by organizers</span>
+                  <span class="muted text-sm">Challenges are off. Organizers set the positions on this ladder.</span>
+                </span>
+              </div>
+            </li>
+          {% endif %}
+        </ul>
       </section>
 
       {% if ladder.challenges_enabled %}
