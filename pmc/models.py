@@ -3096,8 +3096,45 @@ class BoxLeagueRuleViolation(Exception):
 
 BoxStanding = namedtuple('BoxStanding', [
     'rank', 'member', 'played', 'wins', 'ties', 'losses', 'points', 'is_promoted', 'is_relegated'])
-BoxSummary = namedtuple('BoxSummary', [
-    'box', 'name', 'standings', 'box_matches', 'is_viewer_box'])
+
+
+class BoxSummary(namedtuple('BoxSummary', [
+        'box', 'name', 'standings', 'box_matches', 'is_viewer_box'])):
+    __slots__ = ()
+
+    def get_counted_matches(self):
+        member_ids = {standing.member.pk for standing in self.standings}
+        return [
+            box_match for box_match in self.box_matches
+            if box_match.match.player_one_id in member_ids
+            and box_match.match.player_two_id in member_ids
+        ]
+
+    def get_played_matches(self):
+        played_matches = [
+            box_match for box_match in self.get_counted_matches() if box_match.match.has_result()]
+        return sorted(
+            played_matches, key=lambda box_match: box_match.match.result.updated_on, reverse=True)
+
+    def get_unplayed_matches(self):
+        return [
+            box_match for box_match in self.get_counted_matches() if not box_match.match.has_result()]
+
+    def get_match_count(self):
+        return len(self.get_counted_matches())
+
+    def get_played_count(self):
+        return len(self.get_played_matches())
+
+    def get_percent_played(self):
+        match_count = self.get_match_count()
+        return round(100 * self.get_played_count() / match_count) if match_count else 0
+
+    def get_promoted_count(self):
+        return sum(1 for standing in self.standings if standing.is_promoted)
+
+    def get_relegated_count(self):
+        return sum(1 for standing in self.standings if standing.is_relegated)
 
 
 def box_display_name(tier_name, position_in_level, boxes_on_level):

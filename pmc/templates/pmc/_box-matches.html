@@ -1,4 +1,4 @@
-{% for box_match in summary.box_matches %}
+{% for box_match in box_matches %}
   {% with match=box_match.match %}
     <li>
       {% if session.is_active and playgroup_member.is_staff %}

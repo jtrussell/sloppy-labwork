@@ -1,20 +1,27 @@
-.box-board {
-  margin-top: var(--space-6);
+.box-tier {
+  --grid-min: 22rem;
 }
 
-@media (min-width: 720px) {
-  .box-board--split {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: var(--space-6) var(--space-5);
-    align-items: start;
-  }
+.box-feed {
+  display: grid;
+  gap: var(--space-4);
+}
 
-  .box-board--split > * + * {
-    margin-top: 0;
-  }
+.box-feed > * + * {
+  margin-top: 0;
+}
 
-  .box-board__others {
-    grid-column: 1 / -1;
-  }
+.box-feed__day {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.box-feed__results {
+  flex: 1;
+  min-width: 0;
+}
+
+.box-feed__results .list__item {
+  min-height: var(--tap-min);
 }

@@ -1,0 +1,111 @@
+{% extends "pmc/_base.html" %}
+{% load humanize static %}
+
+{% block extra_head %}
+  <link rel="stylesheet" href="{% static 'pmc/css/box-league.css' %}">
+{% endblock %}
+
+{% block content %}
+  <a class="text-link" href="{{ tier_url }}">{% include 'pmc/_icon.html' with name='chevron-left' class_name='icon--sm' %}{{ league.name }}</a>
+  <div class="page-header">
+    <h1>{{ summary.name }}</h1>
+    {% if summary.is_viewer_box %}<span class="chip chip--primary">Your box</span>{% endif %}
+  </div>
+  <ul class="meta">
+    <li>Session {{ session.number }}</li>
+    {% if session.is_proposed %}
+      <li>Proposed</li>
+    {% elif session.starts_on %}
+      <li>{{ session.starts_on|date:"SHORT_DATE_FORMAT" }} – {{ session.ends_on|date:"SHORT_DATE_FORMAT" }}</li>
+    {% endif %}
+    {% if session.is_completed %}<li>Completed</li>{% endif %}
+    <li>{{ summary.standings|length }} player{{ summary.standings|length|pluralize }}</li>
+  </ul>
+
+  {% if not session.is_proposed %}
+    <div class="stat-grid">
+      {% if summary.is_viewer_box and viewer_standing %}
+        <div class="stat">
+          <span class="stat__value">{{ viewer_standing.rank|ordinal }}</span>
+          <span class="stat__label">Your rank</span>
+        </div>
+      {% endif %}
+      <div class="stat">
+        <span class="stat__value">{{ summary.get_played_count }}/{{ summary.get_match_count }}</span>
+        <span class="stat__label">Games played</span>
+      </div>
+      {% if session_days_left is not None and session_days_left >= 0 %}
+        <div class="stat">
+          <span class="stat__value">{{ session_days_left }}</span>
+          <span class="stat__label">Day{{ session_days_left|pluralize }} left</span>
+        </div>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% if summary.is_viewer_box and session.is_active %}
+    {% include 'pmc/_box-next-step.html' %}
+  {% endif %}
+
+  <div class="{% if session.is_proposed %}stack{% else %}split{% endif %}">
+    <section class="stack">
+      <h2>{% if session.is_proposed %}Proposed Players{% else %}Standings{% endif %}</h2>
+      <div class="card">
+        {% include 'pmc/_box-standings-table.html' %}
+      </div>
+      {% if promoted_count or relegated_count %}
+        <p class="subheading">
+          {% if promoted_count %}Top {{ promoted_count }} move{{ promoted_count|pluralize:"s," }} up to {{ tier_above_name }}.{% endif %}
+          {% if relegated_count %}Bottom {{ relegated_count }} move{{ relegated_count|pluralize:"s," }} down to {{ tier_below_name }}.{% endif %}
+        </p>
+      {% endif %}
+
+      {% if session.is_active %}
+        <h2>Still to Play</h2>
+        {% if unplayed_matches %}
+          <ul class="card list">
+            {% include 'pmc/_box-matches.html' with box_matches=unplayed_matches %}
+          </ul>
+        {% else %}
+          <div class="card muted">Every game in this box has been played.</div>
+        {% endif %}
+      {% endif %}
+    </section>
+
+    {% if not session.is_proposed %}
+      <section class="stack">
+        <h2>Latest Results</h2>
+        {% if result_days %}
+          <ol class="card box-feed">
+            {% for result_day in result_days %}
+              <li class="box-feed__day">
+                <span class="date-tile">
+                  <span class="date-tile__month">{{ result_day.day|date:"M" }}</span>
+                  <span class="date-tile__day">{{ result_day.day|date:"j" }}</span>
+                </span>
+                <ul class="list box-feed__results">
+                  {% include 'pmc/_box-matches.html' with box_matches=result_day.box_matches %}
+                </ul>
+              </li>
+            {% endfor %}
+          </ol>
+        {% else %}
+          <div class="card muted">No results yet.</div>
+        {% endif %}
+      </section>
+    {% endif %}
+  </div>
+
+  {% if previous_summary or next_summary %}
+    <nav class="cluster cluster--between" aria-label="Boxes">
+      {% if previous_summary %}
+        <a class="btn btn--sm btn--ghost" href="{% url 'pmc-pg-box-league-box' playgroup.slug league.pk session.number previous_summary.box.pk %}" rel="prev">{% include 'pmc/_icon.html' with name='chevron-left' class_name='icon--sm' %}{{ previous_summary.name }}</a>
+      {% else %}
+        <span></span>
+      {% endif %}
+      {% if next_summary %}
+        <a class="btn btn--sm btn--ghost" href="{% url 'pmc-pg-box-league-box' playgroup.slug league.pk session.number next_summary.box.pk %}" rel="next">{{ next_summary.name }}{% include 'pmc/_icon.html' with name='chevron-right' class_name='icon--sm' %}</a>
+      {% endif %}
+    </nav>
+  {% endif %}
+{% endblock %}

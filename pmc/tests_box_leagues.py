@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from itertools import combinations
 
 from django.contrib.auth.models import User
@@ -7,9 +7,10 @@ from django.core.exceptions import PermissionDenied
 from django.db import IntegrityError, transaction
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from .models import (
-    BoxLeague, BoxLeagueRuleViolation, BoxLeagueSession, BoxMatch, Feature, Match,
+    BoxLeague, BoxLeagueRuleViolation, BoxLeagueSession, BoxMatch, Feature, Match, MatchResult,
     Playgroup, PlaygroupFeature, PlaygroupMember,
 )
 
@@ -615,14 +616,178 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertContains(response, f"You're confirmed for session {proposal.number}.")
         self.assertNotContains(response, f'hx-post="{confirm_url}"')
 
-    def test_your_box_matches_sit_beside_your_box(self):
+    def box_url(self, session, box_name):
+        return self.league_url(
+            'pmc-pg-box-league-box', session.number, self.summary_named(session, box_name).box.pk)
+
+    def test_session_page_opens_on_the_viewers_tier(self):
+        session = self.start_next_session()
+        self.client.force_login(self.player(5).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertEqual(response.context['selected_tier'].name, 'Silver')
+        self.assertEqual([tier.name for tier in response.context['tiers']], ['Gold', 'Silver', 'Bronze'])
+        self.assertContains(response, 'Silver (you)')
+        self.assertContains(response, self.box_url(session, 'Silver'))
+        self.assertNotContains(response, self.box_url(session, 'Gold'))
+
+    def test_session_page_opens_on_the_top_tier_for_viewers_without_a_box(self):
+        session = self.start_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertEqual(response.context['selected_tier'].name, 'Gold')
+
+    def test_session_page_switches_tiers(self):
         session = self.start_next_session()
         self.client.force_login(self.player(1).user)
-        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
-        self.assertContains(response, 'box-board--split')
-        self.assertContains(response, '<h2>Matches</h2>', html=True)
+        session_url = self.league_url('pmc-pg-box-league-session', session.number)
+        response = self.client.get(session_url + '?tier=3')
+        self.assertEqual(response.context['selected_tier'].name, 'Bronze')
+        self.assertContains(response, self.box_url(session, 'Bronze'))
         self.assertContains(response, reverse(
-            'pmc-pg-member-detail', args=[self.playgroup.slug, self.player(2).user.username]))
+            'pmc-pg-member-detail', args=[self.playgroup.slug, self.player(7).user.username]))
+
+    def test_session_page_ignores_unknown_tiers(self):
+        session = self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        session_url = self.league_url('pmc-pg-box-league-session', session.number)
+        for unknown_tier in ('99', 'gold', ''):
+            response = self.client.get(session_url, {'tier': unknown_tier})
+            self.assertEqual(response.context['selected_tier'].name, 'Gold')
+
+    def test_session_page_shows_how_many_games_each_box_has_played(self):
+        session = self.start_next_session()
+        self.record(session, self.player(1), self.player(2))
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertContains(response, '1 of 3 games played')
+
+    def test_proposed_session_page_has_tiers_and_no_game_counts(self):
+        proposal = self.league.plan_next_session()
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', proposal.number))
+        self.assertEqual(response.context['selected_tier'].name, 'Gold')
+        self.assertContains(response, 'View box')
+        self.assertNotContains(response, 'games played')
+
+    def test_box_page_shows_standings_games_to_play_and_results(self):
+        session = self.start_next_session()
+        self.record(session, self.player(1), self.player(2))
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.box_url(session, 'Gold'))
+        self.assertEqual(response.context['summary'].name, 'Gold')
+        self.assertEqual(len(response.context['unplayed_matches']), 2)
+        self.assertEqual(
+            [len(result_day.box_matches) for result_day in response.context['result_days']], [1])
+        self.assertContains(response, f'{self.player(1)} beat {self.player(2)}')
+        self.assertContains(response, 'Your box')
+        self.assertContains(response, 'Your rank')
+        self.assertContains(response, '1/3')
+        self.assertContains(response, 'Bottom 1 moves down to Silver.')
+        self.assertContains(response, self.league_url(
+            'pmc-pg-box-league-match-result',
+            self.box_match_between(session, self.player(1), self.player(3)).pk))
+        self.assertContains(
+            response, self.league_url('pmc-pg-box-league-session', session.number) + '?tier=1')
+
+    def test_box_page_for_another_box_has_no_next_step_or_record_links(self):
+        session = self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.box_url(session, 'Silver'))
+        self.assertNotContains(response, 'Your box')
+        self.assertNotContains(response, 'next-step')
+        self.assertNotContains(response, 'Record result')
+        self.assertContains(response, 'Top 1 moves up to Gold.')
+        self.assertContains(response, self.box_url(session, 'Gold'))
+        self.assertContains(response, self.box_url(session, 'Bronze'))
+
+    def test_box_page_lists_only_games_between_current_box_players(self):
+        session = self.start_next_session()
+        self.record(session, self.player(1), self.player(2))
+        self.league.assign_to_box(self.player(2), self.summary_named(session, 'Bronze').box)
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.box_url(session, 'Gold'))
+        self.assertEqual(response.context['result_days'], [])
+        self.assertEqual(len(response.context['unplayed_matches']), 1)
+        self.assertContains(response, '0/1')
+
+    def test_box_page_dates_a_changed_result_by_its_latest_change(self):
+        session = self.start_next_session()
+        box_match = self.box_match_between(session, self.player(1), self.player(2))
+        self.league.record_result(box_match, self.player(1), self.player(1).user)
+        MatchResult.objects.filter(match=box_match.match).update(
+            created_on=timezone.now() - timedelta(days=5), updated_on=timezone.now() - timedelta(days=5))
+        box_match.match.refresh_from_db()
+        self.league.change_result(box_match, self.player(2), self.organizer.user)
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.box_url(session, 'Gold'))
+        self.assertEqual(
+            [result_day.day for result_day in response.context['result_days']], [timezone.localdate()])
+
+    def test_box_page_lets_staff_change_results(self):
+        session = self.start_next_session()
+        self.record(session, self.player(1), self.player(2))
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.box_url(session, 'Gold'))
+        self.assertContains(response, 'Change result')
+
+    def test_proposed_box_page_shows_who_has_confirmed(self):
+        proposal = self.league.plan_next_session()
+        self.league.confirm(self.player(1))
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.box_url(proposal, 'Gold'))
+        self.assertContains(response, 'Confirmed')
+        self.assertContains(response, 'Not yet')
+        self.assertNotContains(response, 'Latest Results')
+        self.assertNotContains(response, 'Still to Play')
+
+    def test_completed_box_page_is_read_only(self):
+        first_session = self.start_next_session()
+        self.record(first_session, self.player(1), self.player(2))
+        self.start_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.box_url(first_session, 'Gold'))
+        self.assertContains(response, 'Latest Results')
+        self.assertNotContains(response, 'Still to Play')
+        self.assertNotContains(response, 'Change result')
+
+    def test_box_from_another_session_is_not_found(self):
+        first_session = self.start_next_session()
+        second_session = self.start_next_session()
+        first_gold = self.summary_named(first_session, 'Gold').box
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(
+            self.league_url('pmc-pg-box-league-box', second_session.number, first_gold.pk))
+        self.assertEqual(response.status_code, 404)
+
+    def test_box_page_redirects_non_members_to_the_playgroup(self):
+        session = self.start_next_session()
+        self.client.force_login(User.objects.create_user(username='outsider'))
+        response = self.client.get(self.box_url(session, 'Gold'))
+        self.assertRedirects(response, reverse('pmc-pg-detail', args=[self.playgroup.slug]))
+
+    def test_recording_changing_and_clearing_a_result_return_to_the_box_page(self):
+        session = self.start_next_session()
+        box_match = self.box_match_between(session, self.player(1), self.player(2))
+        result_url = self.league_url('pmc-pg-box-league-match-result', box_match.pk)
+        gold_url = self.box_url(session, 'Gold')
+
+        self.client.force_login(self.player(1).user)
+        self.assertContains(self.client.get(result_url), f'href="{gold_url}"')
+        self.assertRedirects(self.client.post(result_url, {'outcome': 'player_one'}), gold_url)
+        self.assertRedirects(self.client.get(result_url), gold_url)
+
+        self.client.force_login(self.organizer.user)
+        self.assertRedirects(self.client.post(result_url, {'outcome': 'player_two'}), gold_url)
+        self.assertRedirects(
+            self.client.post(self.league_url('pmc-pg-box-league-match-clear', box_match.pk)), gold_url)
+
+    def test_recording_in_a_completed_session_returns_to_the_box_page(self):
+        first_session = self.start_next_session()
+        box_match = self.box_match_between(first_session, self.player(1), self.player(2))
+        self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-match-result', box_match.pk))
+        self.assertRedirects(response, self.box_url(first_session, 'Gold'))
 
     def test_match_result_page_shows_when_the_result_is_due(self):
         session = self.start_next_session()
@@ -835,6 +1000,59 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         })
         self.assertTrue(self.league.is_on_roster(newcomer))
         self.assertEqual(self.box_names_by_username(session)['newcomer'], 'Bronze')
+
+    def test_staff_actions_return_to_the_tier_in_view(self):
+        session = self.start_next_session()
+        bronze = self.summary_named(session, 'Bronze').box
+        session_url = self.league_url('pmc-pg-box-league-session', session.number)
+        bronze_tier_url = f'{session_url}?tier={bronze.level}'
+        self.client.force_login(self.organizer.user)
+
+        response = self.client.get(bronze_tier_url)
+        self.assertContains(response, f'name="tier" value="{bronze.level}"')
+
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', session.number), {
+            'member': self.player(1).pk,
+            'box': bronze.pk,
+            'tier': bronze.level,
+        })
+        self.assertRedirects(response, bronze_tier_url)
+
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-box-add', session.number),
+            {'level': bronze.level, 'tier': bronze.level})
+        self.assertRedirects(response, bronze_tier_url)
+
+        empty_box = session.get_box_summaries()[-1].box
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-box-remove', session.number, empty_box.pk),
+            {'tier': bronze.level}, HTTP_HX_REQUEST='true')
+        self.assertEqual(response['HX-Redirect'], bronze_tier_url)
+
+    def test_proposal_actions_return_to_the_tier_in_view(self):
+        proposal = self.league.plan_next_session()
+        bottom_level = proposal.get_box_summaries()[-1].box.level
+        bottom_tier_url = f"{self.league_url('pmc-pg-box-league-session', proposal.number)}?tier={bottom_level}"
+        self.client.force_login(self.organizer.user)
+
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-rebalance'), {'tier': bottom_level}, follow=True)
+        self.assertEqual(response.redirect_chain[-1][0], bottom_tier_url)
+
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-resize'),
+            {'box_count': len(proposal.get_box_summaries()), 'tier': bottom_level}, follow=True)
+        self.assertEqual(response.redirect_chain[-1][0], bottom_tier_url)
+
+    def test_staff_actions_ignore_a_malformed_tier(self):
+        session = self.start_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', session.number), {
+            'member': self.player(1).pk,
+            'box': self.summary_named(session, 'Bronze').box.pk,
+            'tier': 'x&next=1',
+        })
+        self.assertRedirects(response, self.league_url('pmc-pg-box-league-session', session.number))
 
     def test_box_match_from_another_league_is_not_found(self):
         other_league = BoxLeague.objects.create(playgroup=self.playgroup, name='Other League')

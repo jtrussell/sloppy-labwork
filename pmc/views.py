@@ -2,8 +2,10 @@ from http import HTTPStatus
 import json
 import os
 import csv
+from collections import namedtuple
 from datetime import date
 from datetime import timedelta
+from itertools import groupby
 from django.core.mail import send_mail
 from django.conf import settings
 from django.core.paginator import Paginator, PageNotAnInteger, EmptyPage
@@ -843,6 +845,10 @@ def playgroup_play(request, slug):
     })
 
 
+BoxTier = namedtuple('BoxTier', ['level', 'name', 'summaries', 'is_viewer_tier'])
+BoxResultDay = namedtuple('BoxResultDay', ['day', 'box_matches'])
+
+
 def get_box_league_or_404(slug, league_id):
     return get_object_or_404(
         BoxLeague.objects.select_related('playgroup'),
@@ -869,6 +875,20 @@ def box_league_session_url(session):
         'slug': session.league.playgroup.slug,
         'league_id': session.league_id,
         'number': session.number,
+    })
+
+
+def keep_selected_tier(request, url):
+    tier = request.POST.get('tier') or request.GET.get('tier') or ''
+    return f'{url}?tier={tier}' if tier.isdigit() else url
+
+
+def box_league_box_url(box):
+    return reverse('pmc-pg-box-league-box', kwargs={
+        'slug': box.session.league.playgroup.slug,
+        'league_id': box.session.league_id,
+        'number': box.session.number,
+        'box_id': box.pk,
     })
 
 
@@ -946,6 +966,41 @@ def playgroup_box_league_session(request, slug, league_id, number):
         request, league, get_box_league_session_or_404(league, number))
 
 
+@login_required
+@requires_pg_feature(Feature.Keys.BOX_LEAGUES)
+@is_pg_member_or_redirect_to_playgroup(BOX_LEAGUES_NON_MEMBER_MESSAGE)
+def playgroup_box_league_box(request, slug, league_id, number, box_id):
+    league = get_box_league_or_404(slug, league_id)
+    session = get_box_league_session_or_404(league, number)
+    viewer_member = find_box_league_viewer(request, league)
+    box_summaries = session.get_box_summaries(viewer_member)
+    summary = next((each for each in box_summaries if each.box.pk == box_id), None)
+    if summary is None:
+        raise Http404
+    summary_index = box_summaries.index(summary)
+    return render(request, 'pmc/pg-box-league-box.html', {
+        **build_box_league_viewer_context(league, session, viewer_member, box_summaries),
+        'league': league,
+        'session': session,
+        'summary': summary,
+        'tier_url': f'{box_league_session_url(session)}?tier={summary.box.level}',
+        'unplayed_matches': summary.get_unplayed_matches(),
+        'result_days': group_box_results_by_day(summary.get_played_matches()),
+        'promoted_count': summary.get_promoted_count(),
+        'relegated_count': summary.get_relegated_count(),
+        'tier_above_name': league.get_tier_name(summary.box.level - 1),
+        'tier_below_name': league.get_tier_name(summary.box.level + 1),
+        'previous_summary': box_summaries[summary_index - 1] if summary_index > 0 else None,
+        'next_summary': (
+            box_summaries[summary_index + 1] if summary_index + 1 < len(box_summaries) else None),
+    })
+
+
+def find_box_league_viewer(request, league):
+    return PlaygroupMember.objects.filter(
+        playgroup=league.playgroup, user=request.user).first()
+
+
 def find_viewer_box_standing(viewer_summary, viewer_member):
     if viewer_summary is None:
         return None
@@ -953,22 +1008,40 @@ def find_viewer_box_standing(viewer_summary, viewer_member):
         (standing for standing in viewer_summary.standings if standing.member.pk == viewer_member.pk), None)
 
 
-def render_box_league_session(request, league, session):
-    viewer_member = PlaygroupMember.objects.filter(
-        playgroup=league.playgroup, user=request.user).first()
-    box_summaries = session.get_box_summaries(viewer_member) if session else []
-    assigned_member_ids = {
-        standing.member.pk for summary in box_summaries for standing in summary.standings}
-    confirmed_member_ids = session.get_confirmed_member_ids() if session and session.is_proposed() else set()
-    waiting_members = [
-        roster_entry.member
-        for roster_entry in league.roster.select_related('member__user')
-        if roster_entry.member_id not in assigned_member_ids
+def group_box_results_by_day(played_matches):
+    def played_day(box_match):
+        return timezone.localtime(box_match.match.result.updated_on).date()
+
+    return [
+        BoxResultDay(day, list(box_matches_on_day))
+        for day, box_matches_on_day in groupby(played_matches, key=played_day)
     ]
-    is_session_open = session is not None and not session.is_completed()
-    viewer_is_staff = viewer_member is not None and viewer_member.is_staff
-    can_organize_session = viewer_is_staff and is_session_open
-    placed_player_count = len(assigned_member_ids)
+
+
+def group_box_summaries_into_tiers(league, box_summaries):
+    tier_names_by_level = league.get_tier_names_by_level()
+    summaries_by_level = {}
+    for summary in box_summaries:
+        summaries_by_level.setdefault(summary.box.level, []).append(summary)
+    return [
+        BoxTier(
+            level=level,
+            name=league.get_tier_name(level, tier_names_by_level),
+            summaries=summaries_on_level,
+            is_viewer_tier=any(summary.is_viewer_box for summary in summaries_on_level),
+        )
+        for level, summaries_on_level in sorted(summaries_by_level.items())
+    ]
+
+
+def select_box_tier(tiers, requested_level):
+    requested_tier = next((tier for tier in tiers if str(tier.level) == requested_level), None)
+    viewer_tier = next((tier for tier in tiers if tier.is_viewer_tier), None)
+    return requested_tier or viewer_tier or (tiers[0] if tiers else None)
+
+
+def build_box_league_viewer_context(league, session, viewer_member, box_summaries):
+    confirmed_member_ids = session.get_confirmed_member_ids() if session and session.is_proposed() else set()
     viewer_summary = next((summary for summary in box_summaries if summary.is_viewer_box), None)
     viewer_unplayed_matches = [
         box_match for box_match in (viewer_summary.box_matches if viewer_summary else [])
@@ -980,7 +1053,7 @@ def render_box_league_session(request, league, session):
     awaiting_results = session is not None and session.is_active() and bool(viewer_unplayed_matches)
     viewer_next_match = viewer_unplayed_matches[0] if viewer_unplayed_matches else None
     proposal = league.get_proposed_session()
-    return render(request, 'pmc/pg-box-league-session.html', {
+    return {
         'next_step_is_due': awaiting_confirmation or awaiting_results,
         'viewer_next_match': viewer_next_match,
         'viewer_next_opponent': viewer_next_match.match.get_opponent(viewer_member) if viewer_next_match else None,
@@ -988,11 +1061,35 @@ def render_box_league_session(request, league, session):
         'session_days_left': (
             (session.ends_on - timezone.localdate()).days
             if session is not None and session.is_active() and session.ends_on else None),
+        'viewer_summary': viewer_summary,
         'viewer_standing': find_viewer_box_standing(viewer_summary, viewer_member),
         'viewer_has_confirmed_proposal': (
             proposal is not None and viewer_member is not None
             and viewer_member.pk in proposal.get_confirmed_member_ids()),
         'proposal': proposal,
+        'is_on_roster': is_on_roster,
+        'confirmed_member_ids': confirmed_member_ids,
+        'viewer_has_confirmed': viewer_has_confirmed,
+    }
+
+
+def render_box_league_session(request, league, session):
+    viewer_member = find_box_league_viewer(request, league)
+    box_summaries = session.get_box_summaries(viewer_member) if session else []
+    assigned_member_ids = {
+        standing.member.pk for summary in box_summaries for standing in summary.standings}
+    waiting_members = [
+        roster_entry.member
+        for roster_entry in league.roster.select_related('member__user')
+        if roster_entry.member_id not in assigned_member_ids
+    ]
+    is_session_open = session is not None and not session.is_completed()
+    viewer_is_staff = viewer_member is not None and viewer_member.is_staff
+    can_organize_session = viewer_is_staff and is_session_open
+    placed_player_count = len(assigned_member_ids)
+    tiers = group_box_summaries_into_tiers(league, box_summaries)
+    return render(request, 'pmc/pg-box-league-session.html', {
+        **build_box_league_viewer_context(league, session, viewer_member, box_summaries),
         'placed_player_count': placed_player_count,
         'suggested_box_count': league.suggested_box_count(placed_player_count),
         'resize_form': BoxProposalResizeForm(
@@ -1001,12 +1098,10 @@ def render_box_league_session(request, league, session):
         'league': league,
         'session': session,
         'box_summaries': box_summaries,
-        'viewer_summary': viewer_summary,
+        'tiers': tiers,
+        'selected_tier': select_box_tier(tiers, request.GET.get('tier')),
         'previous_session': session.get_previous_session() if session else None,
         'next_session': session.get_next_session() if session else None,
-        'is_on_roster': is_on_roster,
-        'confirmed_member_ids': confirmed_member_ids,
-        'viewer_has_confirmed': viewer_has_confirmed,
         'waiting_members': waiting_members,
         'is_stale_proposal': session is not None and session.is_stale_proposal(),
         'assignment_form': BoxAssignmentForm(session=session, box_summaries=box_summaries) if can_organize_session else None,
@@ -1120,7 +1215,7 @@ def box_league_proposal(request, slug, league_id):
     proposal = league.get_proposed_session()
     if proposal is None:
         return HttpResponseRedirect(box_league_url(league))
-    return HttpResponseRedirect(box_league_session_url(proposal))
+    return HttpResponseRedirect(keep_selected_tier(request, box_league_session_url(proposal)))
 
 
 @login_required
@@ -1133,7 +1228,7 @@ def rebalance_box_league_session(request, slug, league_id):
         request,
         league.rebalance_proposal,
         _('Proposal rebalanced using confirmed players.'),
-        box_league_url(league, 'pmc-pg-box-league-proposal'),
+        keep_selected_tier(request, box_league_url(league, 'pmc-pg-box-league-proposal')),
     )
 
 
@@ -1146,12 +1241,12 @@ def resize_box_league_session(request, slug, league_id):
     form = BoxProposalResizeForm(request.POST)
     if not form.is_valid():
         report_invalid_form(request, form)
-        return redirect_to(request, box_league_url(league, 'pmc-pg-box-league-proposal'))
+        return redirect_to(request, keep_selected_tier(request, box_league_url(league, 'pmc-pg-box-league-proposal')))
     return run_competition_action(
         request,
         lambda: league.resize_proposal(form.cleaned_data['box_count']),
         _('Boxes updated.'),
-        box_league_url(league, 'pmc-pg-box-league-proposal'),
+        keep_selected_tier(request, box_league_url(league, 'pmc-pg-box-league-proposal')),
     )
 
 
@@ -1165,12 +1260,12 @@ def add_box_league_box(request, slug, league_id, number):
     form = BoxAddForm(request.POST, session=session)
     if not form.is_valid():
         report_invalid_form(request, form)
-        return redirect_to(request, box_league_session_url(session))
+        return redirect_to(request, keep_selected_tier(request, box_league_session_url(session)))
     return run_competition_action(
         request,
         lambda: league.add_box(session, form.cleaned_data['level']),
         _('Box added. Place players into it to create their matches.'),
-        box_league_session_url(session),
+        keep_selected_tier(request, box_league_session_url(session)),
     )
 
 
@@ -1186,7 +1281,7 @@ def remove_box_league_box(request, slug, league_id, number, box_id):
         request,
         lambda: league.remove_box(box),
         _('Box removed.'),
-        box_league_session_url(session),
+        keep_selected_tier(request, box_league_session_url(session)),
     )
 
 
@@ -1244,13 +1339,13 @@ def assign_box_league_player(request, slug, league_id, number):
         request.POST, session=session, box_summaries=session.get_box_summaries())
     if not form.is_valid():
         report_invalid_form(request, form)
-        return redirect_to(request, box_league_session_url(session))
+        return redirect_to(request, keep_selected_tier(request, box_league_session_url(session)))
     member = form.cleaned_data['member']
     return run_competition_action(
         request,
         lambda: league.assign_to_box(member, form.get_box()),
         _('%(name)s placed.') % {'name': member},
-        box_league_session_url(session),
+        keep_selected_tier(request, box_league_session_url(session)),
     )
 
 
@@ -1317,13 +1412,13 @@ def record_box_match_result(request, slug, league_id, box_match_id):
     is_organizer = league.is_organizer(request.user)
     if not is_participant and not is_organizer:
         raise PermissionDenied
-    session_url = box_league_session_url(box_match.box.session)
+    box_url = box_league_box_url(box_match.box)
     if not box_match.box.session.is_active():
         messages.error(request, _('Results can only be recorded while the session is active.'))
-        return HttpResponseRedirect(session_url)
+        return HttpResponseRedirect(box_url)
     if match.has_result() and not is_organizer:
         messages.error(request, _('This match already has a result. Ask an organizer to change it.'))
-        return HttpResponseRedirect(session_url)
+        return HttpResponseRedirect(box_url)
 
     form = MatchOutcomeForm(
         request.POST or None,
@@ -1336,13 +1431,13 @@ def record_box_match_result(request, slug, league_id, box_match_id):
             request,
             lambda: save_result(box_match, form.get_winner(), request.user),
             _('Result recorded.'),
-            session_url,
+            box_url,
         )
     return render(request, 'pmc/pg-box-match-result.html', {
         'league': league,
         'box_match': box_match,
         'form': form,
-        'session_url': session_url,
+        'box_url': box_url,
     })
 
 
@@ -1357,7 +1452,7 @@ def clear_box_match_result(request, slug, league_id, box_match_id):
         request,
         lambda: league.clear_result(box_match, request.user),
         _('Result cleared.'),
-        box_league_session_url(box_match.box.session),
+        box_league_box_url(box_match.box),
     )
 
 

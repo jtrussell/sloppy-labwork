@@ -1,4 +1,4 @@
-<div class="card">
+<div class="card{% if summary.is_viewer_box %} card--glow{% endif %}">
   <div class="card__header">
     <h3 class="card__title">{{ summary.name }}</h3>
     {% if playgroup_member.is_staff and not session.is_completed and not summary.standings %}
@@ -9,72 +9,22 @@
             type="button"
             class="action-menu__item action-menu__item--danger"
             hx-post="{% url 'pmc-pg-box-league-box-remove' playgroup.slug league.pk session.number summary.box.pk %}"
+            hx-vals='{"tier": "{{ selected_tier.level }}"}'
             hx-confirm="Remove the empty box {{ summary.name }}?"
             data-preserve-scroll
           >Remove box</button>
         </div>
       </details>
+    {% else %}
+      <a class="section-heading__action" href="{% url 'pmc-pg-box-league-box' playgroup.slug league.pk session.number summary.box.pk %}">{% if session.is_proposed %}View box{% else %}Standings &amp; results{% endif %}{% include 'pmc/_icon.html' with name='chevron-right' class_name='icon--sm' %}</a>
     {% endif %}
   </div>
-  <div class="table-wrap">
-    <table class="table table--dense">
-      <thead>
-        <tr>
-          <th class="table__rank">#</th>
-          <th>Player</th>
-          {% if not session.is_proposed %}
-            <th class="n">Pts</th>
-            <th class="n table__wide">W-T-L</th>
-          {% else %}
-            <th>Status</th>
-          {% endif %}
-        </tr>
-      </thead>
-      <tbody>
-        {% for standing in summary.standings %}
-          <tr class="{% if standing.member.pk == playgroup_member.pk %}table__row--me{% endif %}{% if standing.is_promoted %} table__row--up{% endif %}{% if standing.is_relegated %} table__row--down{% endif %}">
-            <td class="table__rank">{{ standing.rank }}</td>
-            <td class="table__player">
-              <div class="player">
-                <img class="avatar avatar--sm" src="{{ standing.member.user.pmc_profile.get_avatar.src }}" alt="">
-                <div class="player__body">
-                  <a class="player__name" href="{% url 'pmc-pg-member-detail' playgroup.slug standing.member.user.username %}">{{ standing.member }}</a>
-                  {% if standing.is_promoted %}<span class="player__note">Moving up</span>{% endif %}
-                  {% if standing.is_relegated %}<span class="player__note">Moving down</span>{% endif %}
-                  {% if not session.is_proposed %}
-                    <span class="player__note table__narrow">{{ standing.wins }}-{{ standing.ties }}-{{ standing.losses }}</span>
-                  {% endif %}
-                </div>
-              </div>
-            </td>
-            {% if not session.is_proposed %}
-              <td class="n">{{ standing.points }}</td>
-              <td class="n table__wide">{{ standing.wins }}-{{ standing.ties }}-{{ standing.losses }}</td>
-            {% else %}
-              <td>
-                {% if standing.member.pk in confirmed_member_ids %}
-                  <span class="chip chip--success">Confirmed</span>
-                {% else %}
-                  <span class="chip">Not yet</span>
-                {% endif %}
-              </td>
-            {% endif %}
-          </tr>
-        {% empty %}
-          <tr>
-            <td colspan="{% if session.is_proposed %}3{% else %}4{% endif %}" class="table__empty">No players in this box.</td>
-          </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+  {% include 'pmc/_box-standings-table.html' %}
 
-  {% if summary.box_matches and not summary.is_viewer_box %}
-    <details class="disclosure">
-      <summary>Matches</summary>
-      <ul class="list">
-        {% include 'pmc/_box-matches.html' %}
-      </ul>
-    </details>
+  {% if not session.is_proposed and summary.get_match_count %}
+    <div class="level__bar" role="img" aria-label="{{ summary.get_played_count }} of {{ summary.get_match_count }} games played">
+      <div class="level__fill" style="width: {{ summary.get_percent_played }}%"></div>
+    </div>
+    <p class="subheading">{{ summary.get_played_count }} of {{ summary.get_match_count }} games played</p>
   {% endif %}
 </div>

@@ -14,7 +14,7 @@
       {% csrf_token %}
       {% include 'pmc/_form-fields.html' with form=form %}
       <div class="form__actions">
-        <a class="btn btn--ghost" href="{{ session_url }}">Cancel</a>
+        <a class="btn btn--ghost" href="{{ box_url }}">Cancel</a>
         <button class="btn btn--solid" type="submit">Save Result</button>
       </div>
     </form>

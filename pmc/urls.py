@@ -98,6 +98,8 @@ urlpatterns = [
          views.sit_out_box_league_session, name='pmc-pg-box-league-sit-out'),
     path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/',
          views.playgroup_box_league_session, name='pmc-pg-box-league-session'),
+    path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/boxes/<int:box_id>/',
+         views.playgroup_box_league_box, name='pmc-pg-box-league-box'),
     path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/assign/',
          views.assign_box_league_player, name='pmc-pg-box-league-assign'),
     path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/players/<int:member_id>/remove/',
