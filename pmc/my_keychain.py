@@ -115,8 +115,7 @@ def _owed_items(user, member_playgroups):
         _ladder_challenge_items(user, ladder_playgroup_ids)
         + _box_match_items(user, box_league_playgroup_ids)
     )
-    return sorted(items_with_deadline, key=_deadline_sort_key) + _box_confirmation_items(
-        user, box_league_playgroup_ids)
+    return sorted(items_with_deadline, key=_deadline_sort_key)
 
 
 def _playgroup_ids_with(enabled_feature_keys_by_playgroup_id, feature_key):
@@ -212,31 +211,6 @@ def _end_of_day(day):
     if day is None:
         return None
     return timezone.make_aware(datetime.combine(day, time.max))
-
-
-def _box_confirmation_items(user, playgroup_ids):
-    proposals = BoxLeagueSession.objects.filter(
-        status=BoxLeagueSession.SessionStatuses.PROPOSED,
-        league__playgroup_id__in=playgroup_ids,
-        league__roster__member__user=user,
-    ).exclude(confirmations__member__user=user).select_related('league__playgroup').order_by('pk')
-    return [_box_confirmation_item(proposal) for proposal in proposals]
-
-
-def _box_confirmation_item(proposal):
-    league = proposal.league
-    return UpNextItem(
-        title=league.name,
-        detail=_('is planning its next session. Confirm that you are playing.'),
-        context=_('Next session'),
-        playgroup_name=league.playgroup.name,
-        url=reverse('pmc-pg-box-league-session', kwargs={
-            'slug': league.playgroup.slug, 'league_id': league.pk, 'number': proposal.number}),
-        action_label=_('Review'),
-        due_on=None,
-        event=None,
-        is_registered=False,
-    )
 
 
 def _upcoming_events():

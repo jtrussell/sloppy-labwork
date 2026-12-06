@@ -1,0 +1,23 @@
+<li
+  class="list__item drag-drop-item"
+  draggable="true"
+  data-board-player
+  data-member-id="{{ board_player.member.pk }}"
+  data-current-box-id="{{ board_player.box_id|default:'' }}"
+>
+  <div class="list__body">
+    <div class="player">
+      <img class="avatar avatar--sm" src="{{ board_player.member.user.pmc_profile.get_avatar.src }}" alt="" draggable="false">
+      <div class="player__body">
+        <span class="player__name">{{ board_player.member }}</span>
+        <span class="player__note">{% if board_player.origin.previous_box_name %}Was {{ board_player.origin.previous_box_name }}{% if board_player.origin.was_dropped %} &middot; Dropped{% endif %}{% elif board_player.origin %}Returning{% else %}New{% endif %}</span>
+      </div>
+    </div>
+  </div>
+  <button
+    type="button"
+    class="btn btn--ghost"
+    data-dialog-open="place-player-dialog"
+    aria-label="Move {{ board_player.member }}"
+  >Move</button>
+</li>

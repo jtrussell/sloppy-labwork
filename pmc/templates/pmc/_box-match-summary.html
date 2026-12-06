@@ -10,4 +10,5 @@
       {{ match.player_one }} vs {{ match.player_two }}
     {% endif %}
   </span>
+  {% if match.result.is_forfeit %}<span class="chip chip--outline">Forfeit</span>{% endif %}
 </span>

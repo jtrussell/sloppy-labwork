@@ -10,7 +10,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .models import (
-    BoxLeague, BoxLeagueRuleViolation, BoxLeagueSession, BoxMatch, Feature, Match, MatchResult,
+    Box, BoxLeague, BoxLeagueRuleViolation, BoxLeagueSession, BoxMatch, Feature, Match, MatchResult,
     Playgroup, PlaygroupFeature, PlaygroupMember,
 )
 
@@ -56,6 +56,11 @@ class BoxLeagueTestBase(TestCase):
             self.league.plan_next_session()
         return self.league.start_session(date(2026, 10, 1), date(2026, 11, 1))
 
+    def empty_box_named(self, session, name):
+        box = self.summary_named(session, name).box
+        box.assignments.all().delete()
+        return box
+
     def summary_named(self, session, name):
         return next(summary for summary in session.get_box_summaries() if summary.name == name)
 
@@ -98,10 +103,20 @@ class BoxLeagueTierTests(BoxLeagueTestBase):
             [summary.name for summary in proposal.get_box_summaries()],
             ['Gold', 'Silver A', 'Silver B'])
 
-    def test_renaming_a_tier_renames_existing_boxes(self):
+    def test_league_tier_names_only_name_new_tiers(self):
         session = self.start_next_session()
-        self.league.rename_tiers(['Diamond', 'Silver', 'Bronze'])
-        self.assertEqual(set(self.usernames_in(session, 'Diamond')), {'player1', 'player2', 'player3'})
+        self.league.rename_tiers(['Diamond', 'Silver', 'Bronze', 'Iron'])
+        self.assertEqual(set(self.usernames_in(session, 'Gold')), {'player1', 'player2', 'player3'})
+        self.league.add_box(session, 4)
+        self.assertEqual(session.get_box_summaries()[-1].name, 'Iron')
+
+    def test_a_tier_with_one_box_shows_only_the_tier_name(self):
+        session = self.start_next_session()
+        added_box = self.league.add_box(session, 1)
+        self.assertEqual(
+            [summary.name for summary in session.get_box_summaries()][:2], ['Gold A', 'Gold B'])
+        self.league.remove_box(added_box)
+        self.assertEqual(session.get_box_summaries()[0].name, 'Gold')
 
     def test_unplayed_active_boxes_order_players_reproducibly(self):
         session = self.start_next_session()
@@ -155,7 +170,7 @@ class BoxLeagueLifecycleTests(BoxLeagueTestBase):
 
         proposal = self.league.plan_next_session()
         for player in self.players[3:]:
-            self.league.remove_from_session(player, proposal)
+            self.league.leave(player)
         session = self.league.start_session(date(2026, 10, 1), date(2026, 11, 1))
         self.assertEqual([summary.name for summary in session.get_box_summaries()], ['Gold'])
 
@@ -207,11 +222,53 @@ class BoxLeagueMovementTests(BoxLeagueTestBase):
         self.assertEqual(self.usernames_in(proposal, 'Silver'), ['player3', 'player5', 'player7'])
         self.assertEqual(self.usernames_in(proposal, 'Bronze'), ['player6', 'player8', 'player9'])
 
-    def test_layout_changes_apply_to_the_next_proposal(self):
+    def test_next_proposal_keeps_the_shape_when_the_league_layout_changes(self):
         self.use_pyramid()
         proposal = self.league.plan_next_session()
         self.assertEqual(
-            [summary.name for summary in proposal.get_box_summaries()], ['Gold', 'Silver A', 'Silver B'])
+            [summary.name for summary in proposal.get_box_summaries()], ['Gold', 'Silver', 'Bronze'])
+
+    def test_each_box_follows_its_own_counts(self):
+        silver_box = self.summary_named(self.session, 'Silver').box
+        silver_box.promotion_count = 2
+        silver_box.relegation_count = 0
+        silver_box.save()
+        silver = self.summary_named(self.session, 'Silver')
+        self.assertEqual([standing.is_promoted for standing in silver.standings], [True, True, False])
+        self.assertFalse(any(standing.is_relegated for standing in silver.standings))
+        proposal = self.league.plan_next_session()
+        self.assertEqual(
+            self.usernames_in(proposal, 'Gold'), ['player1', 'player2', 'player4', 'player5'])
+        self.assertEqual(self.usernames_in(proposal, 'Silver'), ['player3', 'player6', 'player7'])
+        self.assertEqual(self.usernames_in(proposal, 'Bronze'), ['player8', 'player9'])
+
+    def test_boxes_without_movement_keep_everyone_in_place(self):
+        Box.objects.filter(session=self.session).update(promotion_count=0, relegation_count=0)
+        self.league.leave(self.player(2))
+        proposal = self.league.plan_next_session()
+        self.assertEqual(self.usernames_in(proposal, 'Gold'), ['player1', 'player3'])
+        self.assertEqual(self.usernames_in(proposal, 'Silver'), ['player4', 'player5', 'player6'])
+        self.assertEqual(self.usernames_in(proposal, 'Bronze'), ['player7', 'player8', 'player9'])
+
+    def test_next_proposal_copies_box_names_and_counts(self):
+        bronze_box = self.summary_named(self.session, 'Bronze').box
+        bronze_box.name = 'Rookies'
+        bronze_box.promotion_count = 2
+        bronze_box.save()
+        proposal = self.league.plan_next_session()
+        proposed_bronze_box = self.summary_named(proposal, 'Bronze').box
+        self.assertEqual(proposed_bronze_box.name, 'Rookies')
+        self.assertEqual(proposed_bronze_box.promotion_count, 2)
+
+    def test_rebalance_keeps_a_hand_made_shape(self):
+        proposal = self.league.plan_next_session()
+        self.league.add_box(proposal, 3)
+        self.league.rebalance_proposal()
+        self.assertEqual(
+            [summary.name for summary in proposal.get_box_summaries()],
+            ['Gold', 'Silver', 'Bronze A', 'Bronze B'])
+        self.assertEqual(len(self.box_names_by_username(proposal)), 9)
+        self.assertEqual(self.usernames_in(proposal, 'Gold'), ['player1', 'player2', 'player4'])
 
 
 class BoxLeagueSizingTests(BoxLeagueTestBase):
@@ -221,12 +278,13 @@ class BoxLeagueSizingTests(BoxLeagueTestBase):
         self.league.target_box_size = 5
         self.assertEqual(self.league.suggested_box_count(100), 20)
 
-    def test_a_growing_league_gets_more_boxes(self):
+    def test_a_growing_league_keeps_its_boxes_and_adds_newcomers_at_the_bottom(self):
         self.start_next_session()
         for number in range(10, 16):
             self.league.join(self.create_member(f'player{number}'))
         proposal = self.league.plan_next_session()
-        self.assertEqual(len(proposal.get_box_summaries()), 5)
+        self.assertEqual(len(proposal.get_box_summaries()), 3)
+        self.assertEqual(len(self.usernames_in(proposal, 'Bronze')), 9)
 
     def test_pyramid_shape_scales_with_players(self):
         self.use_pyramid()
@@ -237,21 +295,22 @@ class BoxLeagueSizingTests(BoxLeagueTestBase):
             [summary.name for summary in proposal.get_box_summaries()],
             ['Gold', 'Silver A', 'Silver B', 'Bronze A', 'Bronze B', 'Bronze C', 'Bronze D'])
 
-    def test_resizing_a_proposal_keeps_its_players_and_survives_rebalance(self):
+    def test_first_session_boxes_take_the_league_counts(self):
+        self.use_pyramid()
+        self.league.promotion_count = 2
+        self.league.save()
         proposal = self.league.plan_next_session()
-        self.league.resize_proposal(2)
-        self.assertEqual(len(proposal.get_box_summaries()), 2)
-        self.assertEqual(len(self.box_names_by_username(proposal)), 9)
-        for number in range(1, 10):
-            self.league.confirm(self.player(number))
+        gold_box = self.summary_named(proposal, 'Gold').box
+        silver_box = self.summary_named(proposal, 'Silver A').box
+        self.assertEqual((gold_box.promotion_count, gold_box.relegation_count), (2, 2))
+        self.assertEqual((silver_box.promotion_count, silver_box.relegation_count), (2, 1))
+
+    def test_rebalancing_the_first_proposal_keeps_a_hand_made_shape(self):
+        proposal = self.league.plan_next_session()
+        self.league.remove_box(self.empty_box_named(proposal, 'Bronze'))
         self.league.rebalance_proposal()
         self.assertEqual(len(proposal.get_box_summaries()), 2)
-
-    def test_resizing_keeps_players_removed_from_the_proposal_out(self):
-        proposal = self.league.plan_next_session()
-        self.league.remove_from_session(self.player(9), proposal)
-        self.league.resize_proposal(4)
-        self.assertNotIn('player9', self.box_names_by_username(proposal))
+        self.assertEqual(len(self.box_names_by_username(proposal)), 9)
 
     def test_adding_and_removing_boxes_mid_session(self):
         session = self.start_next_session()
@@ -291,52 +350,41 @@ class BoxLeaguePyramidMovementTests(BoxLeagueTestBase):
         self.assertEqual(set(self.usernames_in(proposal, 'Gold')), {'player1', 'player4', 'player5'})
 
 
-class BoxLeagueConfirmationTests(BoxLeagueTestBase):
+class BoxLeagueProposalTests(BoxLeagueTestBase):
     def setUp(self):
         super().setUp()
         self.session = self.start_next_session()
         self.proposal = self.league.plan_next_session()
 
-    def test_rebalance_excludes_unconfirmed_players(self):
-        for number in range(1, 9):
-            self.league.confirm(self.player(number))
+    def test_rebalance_places_the_whole_roster(self):
+        bronze = self.summary_named(self.proposal, 'Bronze').box
+        self.league.assign_to_box(self.player(1), bronze)
         self.league.rebalance_proposal()
-        box_names = self.box_names_by_username(self.proposal)
-        self.assertNotIn('player9', box_names)
-        self.assertEqual(len(box_names), 8)
         self.assertEqual(
-            [len(summary.standings) for summary in self.proposal.get_box_summaries()], [3, 3, 2])
+            [len(summary.standings) for summary in self.proposal.get_box_summaries()], [3, 3, 3])
 
-    def test_joining_during_a_proposal_confirms_and_places_in_the_bottom_tier(self):
+    def test_joining_during_a_proposal_places_in_the_bottom_tier(self):
         newcomer = self.create_member('newcomer')
         self.league.join(newcomer)
-        self.assertIn(newcomer.pk, self.proposal.get_confirmed_member_ids())
         self.assertEqual(self.box_names_by_username(self.proposal)['newcomer'], 'Bronze')
+        self.assertNotIn('newcomer', self.box_names_by_username(self.session))
 
-    def test_removing_from_a_proposal_survives_a_rebalance(self):
-        for number in range(1, 10):
-            self.league.confirm(self.player(number))
-        self.league.remove_from_session(self.player(2), self.proposal)
+    def test_leaving_during_a_proposal_survives_a_rebalance(self):
+        self.league.leave(self.player(2))
+        self.assertNotIn('player2', self.box_names_by_username(self.proposal))
         self.league.rebalance_proposal()
         self.assertNotIn('player2', self.box_names_by_username(self.proposal))
+        self.assertIn('player2', self.box_names_by_username(self.session))
+
+    def test_proposal_goes_stale_when_the_roster_changes(self):
+        self.assertFalse(self.proposal.is_stale_proposal())
+        self.league.leave(self.player(2))
+        self.assertTrue(self.proposal.is_stale_proposal())
 
     def test_proposal_goes_stale_when_boxes_change_mid_session(self):
         bronze = self.summary_named(self.session, 'Bronze').box
         self.league.assign_to_box(self.player(1), bronze)
         self.assertTrue(self.proposal.is_stale_proposal())
-
-    def test_withdrawing_a_confirmation(self):
-        self.league.confirm(self.player(1))
-        self.league.withdraw_confirmation(self.player(1))
-        self.assertNotIn(self.player(1).pk, self.proposal.get_confirmed_member_ids())
-
-    def test_confirming_requires_a_proposal_and_roster_spot(self):
-        outsider = self.create_member('outsider')
-        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'Join the league first'):
-            self.league.confirm(outsider)
-        self.league.discard_proposal()
-        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'no proposed session'):
-            self.league.confirm(self.player(1))
 
     def test_proposal_goes_stale_when_results_change(self):
         self.assertFalse(self.proposal.is_stale_proposal())
@@ -346,11 +394,10 @@ class BoxLeagueConfirmationTests(BoxLeagueTestBase):
         self.proposal.refresh_from_db()
         self.assertFalse(self.proposal.is_stale_proposal())
 
-    def test_placing_a_player_in_the_proposal_confirms_them(self):
+    def test_placing_a_player_in_the_proposal_moves_them(self):
         bronze = self.summary_named(self.proposal, 'Bronze').box
         self.league.assign_to_box(self.player(1), bronze)
         self.assertEqual(self.box_names_by_username(self.proposal)['player1'], 'Bronze')
-        self.assertIn(self.player(1).pk, self.proposal.get_confirmed_member_ids())
 
 
 class BoxLeagueMidSessionTests(BoxLeagueTestBase):
@@ -400,18 +447,102 @@ class BoxLeagueMidSessionTests(BoxLeagueTestBase):
         self.assertTrue(self.league.is_on_roster(newcomer))
         self.assertEqual(BoxMatch.objects.filter(box=bronze).count(), 6)
 
-    def test_removing_from_a_session_keeps_them_waiting_on_the_roster(self):
-        self.league.remove_from_session(self.player(3), self.session)
-        self.assertNotIn('player3', self.box_names_by_username(self.session))
-        self.assertEqual(self.matches_involving(self.player(3)).count(), 1)
+    def test_dropping_forfeits_pending_games_and_keeps_recorded_ones(self):
+        self.league.drop_from_session(self.player(3), self.player(3).user)
+
+        recorded = self.box_match_between(self.session, self.player(1), self.player(3)).match.result
+        self.assertEqual((recorded.winner, recorded.is_forfeit), (self.player(1), False))
+        forfeited = self.box_match_between(self.session, self.player(2), self.player(3)).match.result
+        self.assertEqual((forfeited.winner, forfeited.is_forfeit), (self.player(2), True))
+
+        gold_standings = self.summary_named(self.session, 'Gold').standings
+        dropped_standing = next(standing for standing in gold_standings if standing.member == self.player(3))
+        self.assertTrue(dropped_standing.is_dropped)
+        self.assertEqual((dropped_standing.played, dropped_standing.points), (2, 0))
         self.assertTrue(self.league.is_on_roster(self.player(3)))
 
-    def test_leaving_removes_from_roster_session_and_proposal(self):
+    def test_dropping_needs_a_live_spot_in_the_running_session(self):
+        self.league.drop_from_session(self.player(3), self.player(3).user)
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'already dropped'):
+            self.league.drop_from_session(self.player(3), self.player(3).user)
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'not playing in the current session'):
+            self.league.drop_from_session(self.organizer, self.organizer.user)
+
+    def test_dropped_players_cannot_be_moved(self):
+        self.league.drop_from_session(self.player(3), self.player(3).user)
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'cannot be moved'):
+            self.league.assign_to_box(self.player(3), self.silver)
+
+    def test_new_arrivals_get_no_games_against_dropped_players(self):
+        self.league.drop_from_session(self.player(3), self.player(3).user)
+        newcomer = self.create_member('newcomer')
+        self.league.assign_to_box(newcomer, self.gold)
+        self.assertEqual(self.matches_involving(newcomer).count(), 2)
+        self.assertFalse(self.matches_involving(newcomer).filter(result__isnull=False).exists())
+
+    def test_forfeit_against_a_dropped_player_can_be_changed_but_not_cleared(self):
+        self.league.drop_from_session(self.player(3), self.player(3).user)
+        forfeited = self.box_match_between(self.session, self.player(2), self.player(3))
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'Change the result instead'):
+            self.league.clear_result(forfeited, self.organizer.user)
+        self.league.change_result(forfeited, self.player(3), self.organizer.user)
+        forfeited.match.refresh_from_db()
+        self.assertEqual(
+            (forfeited.match.result.winner, forfeited.match.result.is_forfeit), (self.player(3), False))
+
+    def test_dropped_players_take_no_movement_slot_and_restart_at_the_bottom(self):
+        self.record(self.session, self.player(1), self.player(2))
+        self.league.drop_from_session(self.player(3), self.player(3).user)
+
+        gold_standings = self.summary_named(self.session, 'Gold').standings
+        self.assertEqual(
+            [(standing.member, standing.is_relegated) for standing in gold_standings],
+            [(self.player(1), False), (self.player(2), True), (self.player(3), False)])
+
+        proposal = self.league.plan_next_session()
+        box_names = self.box_names_by_username(proposal)
+        self.assertEqual(len(box_names), 9)
+        self.assertEqual(box_names['player3'], 'Bronze')
+        self.assertEqual(self.usernames_in(proposal, 'Bronze')[-1], 'player3')
+
+    def test_leaving_players_finish_the_session_without_a_movement_slot(self):
+        self.record(self.session, self.player(1), self.player(2))
+        self.record(self.session, self.player(2), self.player(3))
+        self.league.leave(self.player(3))
+
+        gold_standings = self.summary_named(self.session, 'Gold').standings
+        self.assertEqual(
+            [(standing.member, standing.is_relegated, standing.is_leaving) for standing in gold_standings],
+            [(self.player(1), False, False), (self.player(2), True, False), (self.player(3), False, True)])
+        self.assertEqual(self.matches_involving(self.player(3)).count(), 2)
+
+        proposal = self.league.plan_next_session()
+        self.assertNotIn('player3', self.box_names_by_username(proposal))
+
+    def test_rejoining_before_the_next_session_keeps_the_running_session_spot(self):
+        self.league.leave(self.player(3))
+        self.league.join(self.player(3))
+        self.assertIn('player3', self.usernames_in(self.session, 'Gold'))
+        gold_standings = self.summary_named(self.session, 'Gold').standings
+        self.assertFalse(any(standing.is_leaving for standing in gold_standings))
+        proposal = self.league.plan_next_session()
+        self.assertIn('player3', self.box_names_by_username(proposal))
+
+    def test_leaving_markers_are_not_shown_for_completed_sessions(self):
+        self.league.leave(self.player(3))
+        self.start_next_session()
+        self.session.refresh_from_db()
+        gold_standings = self.summary_named(self.session, 'Gold').standings
+        self.assertFalse(any(standing.is_leaving for standing in gold_standings))
+
+    def test_leaving_keeps_the_running_session_and_leaves_the_proposal(self):
         proposal = self.league.plan_next_session()
         self.league.leave(self.player(5))
         self.assertFalse(self.league.is_on_roster(self.player(5)))
-        self.assertNotIn('player5', self.box_names_by_username(self.session))
+        self.assertIn('player5', self.box_names_by_username(self.session))
         self.assertNotIn('player5', self.box_names_by_username(proposal))
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'is not in this league'):
+            self.league.leave(self.player(5))
 
     def test_completed_sessions_cannot_be_changed(self):
         self.start_next_session()
@@ -466,6 +597,19 @@ class BoxLeagueResultTests(BoxLeagueTestBase):
         with self.assertRaises(PermissionDenied):
             self.league.clear_result(self.box_match, self.player(2).user)
 
+    def test_organizer_marks_and_unmarks_a_forfeit(self):
+        self.league.record_result(self.box_match, self.player(1), self.player(1).user)
+        self.league.change_result(self.box_match, self.player(1), self.organizer.user, is_forfeit=True)
+        self.box_match.match.refresh_from_db()
+        self.assertTrue(self.box_match.match.result.is_forfeit)
+        self.league.change_result(self.box_match, self.player(1), self.organizer.user)
+        self.box_match.match.refresh_from_db()
+        self.assertFalse(self.box_match.match.result.is_forfeit)
+
+    def test_a_forfeit_needs_a_winner(self):
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'A forfeit needs a winner'):
+            self.league.record_result(self.box_match, None, self.organizer.user, is_forfeit=True)
+
 
 @override_settings(STORAGES=SIMPLE_STORAGES)
 class BoxLeagueViewTests(BoxLeagueTestBase):
@@ -510,7 +654,6 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         player_response = self.client.get(session_page_url, follow=True)
         self.assertNotContains(player_response, 'place-player-dialog')
         self.assertIsNone(player_response.context['assignment_form'])
-        self.assertIsNone(player_response.context['resize_form'])
         self.assertIsNone(player_response.context['add_box_form'])
 
     def test_nav_and_playgroup_page_show_box_leagues_when_enabled(self):
@@ -533,13 +676,6 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         active_names = [str(link['name']) for link in response.context['nav_links'] if link['is_active']]
         self.assertEqual(active_names, ['Play'])
 
-    def test_settings_page_warns_about_unbalanced_movement(self):
-        self.league.promotion_count = 2
-        self.league.save()
-        self.client.force_login(self.organizer.user)
-        response = self.client.get(self.league_url('pmc-pg-box-league-edit'))
-        self.assertContains(response, 'More players move up than down each session.')
-
     def test_next_step_points_players_to_their_next_game(self):
         session = self.start_next_session()
         self.client.force_login(self.player(1).user)
@@ -548,20 +684,14 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertContains(response, self.league_url(
             'pmc-pg-box-league-match-result', response.context['viewer_next_match'].pk))
 
-    def test_proposal_next_step_asks_players_to_confirm(self):
-        self.start_next_session()
+    def test_proposal_next_step_tells_players_where_they_are_proposed(self):
         proposal = self.league.plan_next_session()
         self.client.force_login(self.player(1).user)
         response = self.client.get(self.league_url('pmc-pg-box-league-session', proposal.number))
-        self.assertContains(response, 'Playing in session 2?')
-        self.assertTrue(response.context['next_step_is_due'])
-        self.assertContains(response, 'pulse-dot')
-
-        self.league.confirm(self.player(1))
-        response = self.client.get(self.league_url('pmc-pg-box-league-session', proposal.number))
+        self.assertContains(response, "You're proposed for Gold in session 1.")
         self.assertFalse(response.context['next_step_is_due'])
         self.assertNotContains(response, 'pulse-dot')
-        self.assertContains(response, 'Up next')
+        self.assertNotContains(response, 'Confirm I')
 
     def test_unplayed_games_make_the_next_step_due(self):
         session = self.start_next_session()
@@ -599,22 +729,154 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         response = self.client.get(self.league_url('pmc-pg-box-league-session', first_session.number))
         self.assertContains(response, 'You finished 1st in Silver</strong> and moved up.')
 
-    def test_players_confirm_for_the_planned_session_from_the_active_session(self):
+    def test_active_session_page_links_to_the_planned_session(self):
         session = self.start_next_session()
         proposal = self.league.plan_next_session()
-        confirm_url = self.league_url('pmc-pg-box-league-confirm')
-        active_session_url = self.league_url('pmc-pg-box-league-session', session.number)
         self.client.force_login(self.player(1).user)
-        response = self.client.get(active_session_url)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
         self.assertContains(response, f'Session {proposal.number} is being planned.')
-        self.assertContains(response, f'Confirm for session {proposal.number}')
-        self.assertContains(response, f'hx-post="{confirm_url}"', count=2)
+        self.assertContains(response, self.league_url('pmc-pg-box-league-session', proposal.number))
 
-        response = self.client.post(confirm_url, HTTP_HX_REQUEST='true')
-        self.assertRedirects(self.client.get(response['HX-Redirect']), active_session_url)
-        response = self.client.get(active_session_url)
-        self.assertContains(response, f"You're confirmed for session {proposal.number}.")
-        self.assertNotContains(response, f'hx-post="{confirm_url}"')
+    def departure_url(self):
+        return self.league_url('pmc-pg-box-league-leave')
+
+    def is_dropped(self, session, member):
+        return session.assignments.get(member=member).is_dropped()
+
+    def test_player_drops_from_the_session_through_the_dialog(self):
+        session = self.start_next_session()
+        session_url = self.league_url('pmc-pg-box-league-session', session.number)
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(session_url)
+        self.assertContains(response, 'departure-dialog')
+        self.assertContains(response, 'Drop from session 1')
+        self.assertContains(response, 'your 2 remaining games are recorded as wins')
+        self.assertContains(response, 'Leave the league after this session')
+
+        response = self.client.post(self.departure_url(), {'drop_from_session': 'on'})
+        self.assertIn('You have dropped from this session.', self.message_texts(response))
+        self.assertTrue(self.is_dropped(session, self.player(1)))
+        self.assertTrue(self.league.is_on_roster(self.player(1)))
+
+        response = self.client.get(session_url)
+        self.assertContains(response, "You've dropped from session 1.")
+        self.assertContains(response, "You'll be placed in the next session.")
+        self.assertNotContains(response, 'Drop from session 1')
+        self.assertFalse(response.context['next_step_is_due'])
+        self.assertContains(response, '<span class="player__note">Dropped</span>', html=True)
+
+    def test_player_leaves_after_the_session_and_can_change_their_mind(self):
+        session = self.start_next_session()
+        session_url = self.league_url('pmc-pg-box-league-session', session.number)
+        self.client.force_login(self.player(1).user)
+        response = self.client.post(self.departure_url(), {'leave_league': 'on'})
+        self.assertIn('You have left the league.', self.message_texts(response))
+        self.assertFalse(self.league.is_on_roster(self.player(1)))
+        self.assertFalse(self.is_dropped(session, self.player(1)))
+
+        response = self.client.get(session_url)
+        self.assertContains(response, "You've left the league")
+        self.assertContains(response, 'Record a Result')
+        self.assertContains(response, 'Stay in the League')
+        self.assertContains(response, 'Drop from session 1')
+        self.assertNotContains(response, 'Leave the league after this session')
+        self.assertContains(response, '<span class="player__note">Leaving</span>', html=True)
+
+        self.client.post(self.league_url('pmc-pg-box-league-join'))
+        self.assertTrue(self.league.is_on_roster(self.player(1)))
+        self.assertNotContains(self.client.get(session_url), 'Stay in the League')
+
+    def test_player_drops_and_leaves_together(self):
+        session = self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        response = self.client.post(
+            self.departure_url(), {'drop_from_session': 'on', 'leave_league': 'on'})
+        self.assertIn('You have dropped from this session and left the league.', self.message_texts(response))
+        self.assertTrue(self.is_dropped(session, self.player(1)))
+        self.assertFalse(self.league.is_on_roster(self.player(1)))
+
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertContains(response, "You've dropped from session 1 and left the league.")
+        self.assertContains(response, 'Join League')
+        self.assertNotContains(response, 'departure-dialog')
+
+    def test_departure_needs_a_choice(self):
+        session = self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        response = self.client.post(self.departure_url(), {})
+        self.assertIn('Choose at least one option.', self.message_texts(response))
+        self.assertTrue(self.league.is_on_roster(self.player(1)))
+        self.assertFalse(self.is_dropped(session, self.player(1)))
+
+    def test_departure_is_refused_for_players_outside_the_league(self):
+        self.start_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.post(self.departure_url(), {'leave_league': 'on'})
+        self.assertIn('You are not in this league.', self.message_texts(response))
+
+    def test_players_cannot_drop_twice_by_posting_again(self):
+        session = self.start_next_session()
+        self.league.drop_from_session(self.player(1), self.player(1).user)
+        self.client.force_login(self.player(1).user)
+        response = self.client.post(self.departure_url(), {'drop_from_session': 'on'})
+        self.assertIn('Choose at least one option.', self.message_texts(response))
+        self.assertTrue(self.is_dropped(session, self.player(1)))
+
+    def test_staff_drop_a_player_from_the_manage_page(self):
+        session = self.start_next_session()
+        drop_url = self.league_url('pmc-pg-box-league-member-drop', self.player(1).pk)
+        self.client.force_login(self.player(2).user)
+        self.assertEqual(self.client.post(drop_url).status_code, 403)
+        self.assertFalse(self.is_dropped(session, self.player(1)))
+
+        self.client.force_login(self.organizer.user)
+        response = self.client.post(drop_url, HTTP_HX_REQUEST='true')
+        self.assertEqual(response['HX-Redirect'], self.league_url('pmc-pg-box-league-manage'))
+        self.assertTrue(self.is_dropped(session, self.player(1)))
+        response = self.client.get(self.league_url('pmc-pg-box-league-manage'))
+        self.assertContains(response, '<span class="chip chip--outline">Dropped</span>', html=True)
+        self.assertNotContains(response, drop_url)
+
+    def test_manage_page_keeps_listing_players_who_are_finishing_the_session(self):
+        self.start_next_session()
+        self.league.leave(self.player(1))
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-manage'))
+        self.assertContains(response, '<span class="chip chip--outline">Leaving</span>', html=True)
+        self.assertContains(response, self.league_url('pmc-pg-box-league-member-drop', self.player(1).pk))
+        self.assertNotContains(
+            response, self.league_url('pmc-pg-box-league-member-remove', self.player(1).pk))
+
+    def test_staff_record_a_forfeit_through_the_result_form(self):
+        session = self.start_next_session()
+        box_match = self.box_match_between(session, self.player(1), self.player(2))
+        result_url = self.league_url('pmc-pg-box-league-match-result', box_match.pk)
+
+        self.client.force_login(self.player(1).user)
+        self.assertNotContains(self.client.get(result_url), 'Record as a forfeit win')
+        self.client.post(result_url, {'outcome': 'player_one', 'is_forfeit': 'on'})
+        box_match.match.refresh_from_db()
+        self.assertFalse(box_match.match.result.is_forfeit)
+
+        self.client.force_login(self.organizer.user)
+        self.assertContains(self.client.get(result_url), 'Record as a forfeit win')
+        response = self.client.post(result_url, {'outcome': 'tie', 'is_forfeit': 'on'})
+        self.assertContains(response, 'A forfeit needs a winner.')
+        self.client.post(result_url, {'outcome': 'player_one', 'is_forfeit': 'on'})
+        box_match.match.refresh_from_db()
+        self.assertTrue(box_match.match.result.is_forfeit)
+        self.assertTrue(self.client.get(result_url).context['form'].initial['is_forfeit'])
+        self.assertContains(
+            self.client.get(self.box_url(session, 'Gold')),
+            '<span class="chip chip--outline">Forfeit</span>', html=True)
+
+    def test_result_page_offers_no_clearing_once_a_player_has_dropped(self):
+        session = self.start_next_session()
+        self.league.drop_from_session(self.player(2), self.player(2).user)
+        box_match = self.box_match_between(session, self.player(1), self.player(2))
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-match-result', box_match.pk))
+        self.assertNotContains(response, 'Clear this result')
 
     def box_url(self, session, box_name):
         return self.league_url(
@@ -730,13 +992,12 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         response = self.client.get(self.box_url(session, 'Gold'))
         self.assertContains(response, 'Change result')
 
-    def test_proposed_box_page_shows_who_has_confirmed(self):
+    def test_proposed_box_page_lists_players_only(self):
         proposal = self.league.plan_next_session()
-        self.league.confirm(self.player(1))
         self.client.force_login(self.player(1).user)
         response = self.client.get(self.box_url(proposal, 'Gold'))
-        self.assertContains(response, 'Confirmed')
-        self.assertContains(response, 'Not yet')
+        self.assertContains(response, 'Proposed Players')
+        self.assertNotContains(response, 'Not yet')
         self.assertNotContains(response, 'Latest Results')
         self.assertNotContains(response, 'Still to Play')
 
@@ -797,21 +1058,22 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertContains(response, 'Result due')
 
     def test_session_page_explains_how_the_league_works(self):
-        self.league.promotion_count = 2
-        self.league.save()
         self.client.force_login(self.player(1).user)
         response = self.client.get(self.league_url('pmc-pg-box-league-detail'))
         self.assertContains(response, '<li>3 per box</li>', html=True)
-        self.assertContains(response, '<li>Top 2 move up</li>', html=True)
-        self.assertContains(response, '<li>Bottom 1 moves down</li>', html=True)
         self.assertContains(response, '<li>1-month sessions</li>', html=True)
 
-    def test_session_page_hides_movement_nobody_makes(self):
-        self.league.relegation_count = 0
-        self.league.save()
+    def test_box_page_explains_movement_from_its_own_counts(self):
+        session = self.start_next_session()
+        silver_box = self.summary_named(session, 'Silver').box
+        silver_box.promotion_count = 2
+        silver_box.relegation_count = 0
+        silver_box.save()
         self.client.force_login(self.player(1).user)
-        response = self.client.get(self.league_url('pmc-pg-box-league-detail'))
-        self.assertNotContains(response, 'down</li>')
+        response = self.client.get(
+            self.league_url('pmc-pg-box-league-box', session.number, silver_box.pk))
+        self.assertContains(response, 'Top 2 move up to Gold.')
+        self.assertNotContains(response, 'down to')
 
     def test_session_page_shows_the_league_description_as_markdown(self):
         self.league.description = 'Meet **Thursdays** at 6pm.'
@@ -842,18 +1104,42 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertContains(response, 'Plan Next Session')
         response = self.client.get(self.league_url('pmc-pg-box-league-manage'))
         self.assertEqual(response.context['active_tab'], 'players')
-        self.assertContains(response, 'Remove from session 1')
+        self.assertContains(response, 'Drop from session 1')
 
-    def test_resize_and_box_views(self):
+    def test_add_and_remove_box_views(self):
         proposal = self.league.plan_next_session()
         self.client.force_login(self.organizer.user)
-        self.client.post(self.league_url('pmc-pg-box-league-resize'), {'box_count': 2})
-        self.assertEqual(len(proposal.get_box_summaries()), 2)
-
         self.client.post(self.league_url('pmc-pg-box-league-box-add', proposal.number), {'level': 3})
+        self.assertEqual(len(proposal.get_box_summaries()), 4)
         empty_box = proposal.get_box_summaries()[-1].box
         self.client.post(self.league_url('pmc-pg-box-league-box-remove', proposal.number, empty_box.pk))
-        self.assertEqual(len(proposal.get_box_summaries()), 2)
+        self.assertEqual(len(proposal.get_box_summaries()), 3)
+
+    def test_rename_tier_view_renames_the_session_tier_only(self):
+        proposal = self.league.plan_next_session()
+        rename_url = self.league_url('pmc-pg-box-league-tier-rename', proposal.number)
+        self.client.force_login(self.player(1).user)
+        self.client.post(rename_url, {'level': 1, 'name': 'Platinum'})
+        self.assertEqual(proposal.tiers.get(level=1).name, 'Gold')
+        self.client.force_login(self.organizer.user)
+        self.client.post(rename_url, {'level': 1, 'name': '   '})
+        self.assertEqual(proposal.tiers.get(level=1).name, 'Gold')
+        self.client.post(rename_url, {'level': 1, 'name': ' Platinum '})
+        self.assertEqual(proposal.tiers.get(level=1).name, 'Platinum')
+        self.assertEqual(proposal.get_box_summaries()[0].name, 'Platinum')
+        self.assertEqual(self.league.get_tier_name(1), 'Gold')
+
+    def test_renamed_tier_is_carried_into_the_next_proposal(self):
+        session = self.start_next_session()
+        self.league.rename_tier(session, 1, 'Platinum')
+        proposal = self.league.plan_next_session()
+        self.assertEqual(proposal.tiers.get(level=1).name, 'Platinum')
+
+    def test_completed_session_tiers_cannot_be_renamed(self):
+        first_session = self.start_next_session()
+        self.start_next_session()
+        with self.assertRaises(BoxLeagueRuleViolation):
+            self.league.rename_tier(first_session, 1, 'Platinum')
 
     def test_league_home_redirects_to_the_current_session(self):
         session = self.start_next_session()
@@ -873,15 +1159,6 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         response = self.client.get(self.league_url('pmc-pg-box-league-session', second_session.number))
         self.assertEqual(response.context['viewer_summary'].name, 'Silver')
         self.assertContains(response, self.league_url('pmc-pg-box-league-session', first_session.number))
-
-    def test_confirming_from_the_proposal_page(self):
-        self.start_next_session()
-        proposal = self.league.plan_next_session()
-        self.client.force_login(self.player(4).user)
-        response = self.client.get(self.league_url('pmc-pg-box-league-session', proposal.number))
-        self.assertContains(response, "Confirm I'm In")
-        self.client.post(self.league_url('pmc-pg-box-league-confirm'))
-        self.assertIn(self.player(4).pk, proposal.get_confirmed_member_ids())
 
     def test_record_result_view_for_participants_only(self):
         session = self.start_next_session()
@@ -1001,6 +1278,104 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertTrue(self.league.is_on_roster(newcomer))
         self.assertEqual(self.box_names_by_username(session)['newcomer'], 'Bronze')
 
+    def test_board_is_for_staff_and_needs_a_proposal(self):
+        board_url = self.league_url('pmc-pg-box-league-arrange')
+        self.client.force_login(self.organizer.user)
+        self.assertRedirects(
+            self.client.get(board_url), self.league_url('pmc-pg-box-league-detail'),
+            fetch_redirect_response=False)
+
+        self.league.plan_next_session()
+        response = self.client.get(board_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [board_tier.name for board_tier in response.context['board_tiers']],
+            ['Gold', 'Silver', 'Bronze'])
+        self.assertContains(response, 'name="return_to" value="arrange"')
+
+        self.client.force_login(self.player(1).user)
+        self.assertNotEqual(self.client.get(board_url).status_code, 200)
+
+    def test_board_shows_where_each_player_came_from(self):
+        first_session = self.start_next_session()
+        self.league.drop_from_session(self.player(2), self.organizer.user)
+        newcomer = self.create_member('newcomer')
+        self.league.join(newcomer)
+        self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-arrange'))
+        origins_by_username = {
+            board_player.member.user.username: board_player.origin
+            for board_tier in response.context['board_tiers']
+            for board_box in board_tier.boxes
+            for board_player in board_box.players
+        }
+        previous_box_names = self.box_names_by_username(first_session)
+        self.assertEqual(origins_by_username['player1'], (previous_box_names['player1'], False))
+        self.assertEqual(origins_by_username['player2'], (previous_box_names['player2'], True))
+        self.assertIsNone(origins_by_username['newcomer'])
+        self.assertContains(response, f'Was {previous_box_names["player1"]}')
+        self.assertContains(response, 'Dropped')
+        self.assertContains(response, 'New')
+
+    def test_players_who_skipped_a_session_are_returning(self):
+        self.start_next_session()
+        self.league.leave(self.player(1))
+        self.start_next_session()
+        self.league.join(self.player(1))
+        proposal = self.league.plan_next_session()
+        origins = proposal.get_player_origins_by_member_id()
+        self.assertEqual(origins[self.player(1).pk], (None, False))
+        self.assertIsNotNone(origins[self.player(2).pk].previous_box_name)
+
+    def test_everyone_is_new_in_the_first_session(self):
+        proposal = self.league.plan_next_session()
+        self.assertEqual(proposal.get_player_origins_by_member_id(), {})
+
+    def test_moves_from_the_board_return_to_the_board(self):
+        proposal = self.league.plan_next_session()
+        bronze = self.summary_named(proposal, 'Bronze').box
+        board_url = self.league_url('pmc-pg-box-league-arrange')
+        self.client.force_login(self.organizer.user)
+
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', proposal.number), {
+            'member': self.player(1).pk,
+            'box': bronze.pk,
+            'return_to': 'arrange',
+        })
+        self.assertRedirects(response, board_url)
+        self.assertEqual(self.box_names_by_username(proposal)['player1'], 'Bronze')
+
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', proposal.number), {
+            'member': self.player(1).pk,
+            'return_to': 'arrange',
+        })
+        self.assertRedirects(response, board_url)
+
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-rebalance'), {'return_to': 'arrange'})
+        self.assertRedirects(response, board_url)
+
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', proposal.number), {
+            'member': self.player(1).pk,
+            'box': bronze.pk,
+            'return_to': 'https://example.com/',
+        })
+        self.assertRedirects(
+            response, self.league_url('pmc-pg-box-league-session', proposal.number))
+
+    def test_board_return_is_ignored_for_a_running_session(self):
+        session = self.start_next_session()
+        self.league.plan_next_session()
+        bronze = self.summary_named(session, 'Bronze').box
+        self.client.force_login(self.organizer.user)
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', session.number), {
+            'member': self.player(1).pk,
+            'box': bronze.pk,
+            'return_to': 'arrange',
+        })
+        self.assertRedirects(response, self.league_url('pmc-pg-box-league-session', session.number))
+
     def test_staff_actions_return_to_the_tier_in_view(self):
         session = self.start_next_session()
         bronze = self.summary_named(session, 'Bronze').box
@@ -1039,11 +1414,6 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
             self.league_url('pmc-pg-box-league-rebalance'), {'tier': bottom_level}, follow=True)
         self.assertEqual(response.redirect_chain[-1][0], bottom_tier_url)
 
-        response = self.client.post(
-            self.league_url('pmc-pg-box-league-resize'),
-            {'box_count': len(proposal.get_box_summaries()), 'tier': bottom_level}, follow=True)
-        self.assertEqual(response.redirect_chain[-1][0], bottom_tier_url)
-
     def test_staff_actions_ignore_a_malformed_tier(self):
         session = self.start_next_session()
         self.client.force_login(self.organizer.user)
@@ -1077,7 +1447,8 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.client.force_login(newcomer.user)
         self.client.post(self.league_url('pmc-pg-box-league-join'))
         self.assertTrue(self.league.is_on_roster(newcomer))
-        response = self.client.post(self.league_url('pmc-pg-box-league-leave'), HTTP_HX_REQUEST='true')
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-leave'), {'leave_league': 'on'}, HTTP_HX_REQUEST='true')
         self.assertEqual(response['HX-Redirect'], self.league_url('pmc-pg-box-league-detail'))
         self.assertFalse(self.league.is_on_roster(newcomer))
 

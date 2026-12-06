@@ -31,7 +31,7 @@
           </a>
         </li>
       {% empty %}
-        <li class="muted">No sessions yet. Plan the first one to propose boxes and ask players to confirm.</li>
+        <li class="muted">No sessions yet. Plan the first one to propose boxes.</li>
       {% endfor %}
     </ul>
   {% else %}
@@ -49,31 +49,40 @@
           </tr>
         </thead>
         <tbody>
-          {% for roster_entry, box_name in roster %}
+          {% for roster_row in roster_rows %}
             <tr>
-              <td>{{ roster_entry.member }}</td>
-              <td>{{ box_name|default:"Waiting" }}</td>
+              <td>{{ roster_row.member }}</td>
+              <td>
+                {{ roster_row.box_name|default:"Waiting" }}
+                {% if roster_row.is_dropped %}<span class="chip chip--outline">Dropped</span>{% endif %}
+                {% if not roster_row.is_on_roster %}<span class="chip chip--outline">Leaving</span>{% endif %}
+              </td>
               <td class="table__actions">
-                <details class="action-menu" data-menu>
-                  <summary class="action-menu__trigger" aria-label="Actions for {{ roster_entry.member }}">{% include 'pmc/_icon.html' with name='more' %}</summary>
-                  <div class="action-menu__list">
-                    {% if box_name %}
-                      <button
-                        type="button"
-                        class="action-menu__item"
-                        hx-post="{% url 'pmc-pg-box-league-session-remove' playgroup.slug league.pk current_session.number roster_entry.member_id %}"
-                        hx-confirm="Remove {{ roster_entry.member }} from session {{ current_session.number }}? Their unplayed matches will be deleted."
-                      >Remove from session {{ current_session.number }}</button>
-                    {% endif %}
-                    <button
-                      type="button"
-                      class="action-menu__item action-menu__item--danger"
-                      hx-post="{% url 'pmc-pg-box-league-member-remove' playgroup.slug league.pk roster_entry.member_id %}"
-                      hx-confirm="Remove {{ roster_entry.member }} from {{ league.name }}?"
-                      data-preserve-scroll
-                    >Remove from league</button>
-                  </div>
-                </details>
+                {% if roster_row.can_drop or roster_row.is_on_roster %}
+                  <details class="action-menu" data-menu>
+                    <summary class="action-menu__trigger" aria-label="Actions for {{ roster_row.member }}">{% include 'pmc/_icon.html' with name='more' %}</summary>
+                    <div class="action-menu__list">
+                      {% if roster_row.can_drop %}
+                        <button
+                          type="button"
+                          class="action-menu__item"
+                          hx-post="{% url 'pmc-pg-box-league-member-drop' playgroup.slug league.pk roster_row.member.pk %}"
+                          hx-confirm="Drop {{ roster_row.member }} from session {{ current_session.number }}? Their unplayed games become wins for their opponents. This cannot be undone."
+                          data-preserve-scroll
+                        >Drop from session {{ current_session.number }}</button>
+                      {% endif %}
+                      {% if roster_row.is_on_roster %}
+                        <button
+                          type="button"
+                          class="action-menu__item action-menu__item--danger"
+                          hx-post="{% url 'pmc-pg-box-league-member-remove' playgroup.slug league.pk roster_row.member.pk %}"
+                          hx-confirm="Remove {{ roster_row.member }} from {{ league.name }}? They finish any session they are playing and are not placed in later ones."
+                          data-preserve-scroll
+                        >Remove from league</button>
+                      {% endif %}
+                    </div>
+                  </details>
+                {% endif %}
               </td>
             </tr>
           {% empty %}

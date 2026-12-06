@@ -111,18 +111,18 @@ class UpNextTests(MyKeychainTestBase):
         league.record_result(BoxMatch.objects.get(box__session__league=league), self.viewer, self.viewer.user)
         self.assertIsNone(self.up_next())
 
-    def test_unconfirmed_box_proposal_asks_for_review(self):
+    def test_box_proposal_asks_nothing_of_players(self):
         self.set_feature(Feature.Keys.BOX_LEAGUES)
         league = BoxLeague.objects.create(playgroup=self.playgroup, name='Winter League', target_box_size=3)
         league.join(self.viewer)
         league.join(self.opponent)
-        proposal = league.plan_next_session()
-        up_next = self.up_next()
-        self.assertTrue(up_next.is_due)
-        self.assertEqual(up_next.headline.action_label, 'Review')
-        self.assertEqual(up_next.headline.url, reverse('pmc-pg-box-league-session', kwargs={
-            'slug': 'the-lounge', 'league_id': league.pk, 'number': proposal.number}))
-        league.confirm(self.viewer)
+        league.plan_next_session()
+        self.assertIsNone(self.up_next())
+
+    def test_dropped_players_have_no_box_matches_left_to_play(self):
+        self.set_feature(Feature.Keys.BOX_LEAGUES)
+        league = self.create_active_box_league([self.viewer, self.opponent], date.today() + timedelta(days=20))
+        league.drop_from_session(self.opponent, self.opponent.user)
         self.assertIsNone(self.up_next())
 
     def test_soonest_deadline_is_the_headline(self):

@@ -12,7 +12,7 @@ from .models import EventFormat
 from .models import Ladder
 from .models import BoxLeague
 from django.db.models import Max
-from django.utils.translation import gettext_lazy as _
+from django.utils.translation import gettext_lazy as _, ngettext
 
 
 class EmptyableCheckboxSelectMultiple(forms.CheckboxSelectMultiple):
@@ -462,6 +462,67 @@ class MatchOutcomeForm(forms.Form):
         }[self.cleaned_data['outcome']]
 
 
+class BoxMatchOutcomeForm(MatchOutcomeForm):
+    is_forfeit = forms.BooleanField(
+        required=False, label=_('Record as a forfeit win'),
+        help_text=_('Counts as a normal win and is labelled Forfeit in results.'))
+
+    def __init__(self, *args, allow_forfeit, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not allow_forfeit:
+            del self.fields['is_forfeit']
+
+    @classmethod
+    def initial_for(cls, result):
+        return {**super().initial_for(result), 'is_forfeit': result.is_forfeit}
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if cleaned_data.get('is_forfeit') and cleaned_data.get('outcome') == self.TIE:
+            self.add_error('is_forfeit', _('A forfeit needs a winner.'))
+        return cleaned_data
+
+    def records_forfeit(self):
+        return self.cleaned_data.get('is_forfeit', False)
+
+
+class BoxLeagueDepartureForm(forms.Form):
+    drop_from_session = forms.BooleanField(required=False)
+    leave_league = forms.BooleanField(
+        required=False,
+        help_text=_('You will not be placed in future sessions. You can rejoin any time.'))
+
+    def __init__(self, *args, droppable_session, games_left, can_leave, **kwargs):
+        super().__init__(*args, **kwargs)
+        if droppable_session is None:
+            del self.fields['drop_from_session']
+        else:
+            self.fields['drop_from_session'].label = _('Drop from session %(number)s') % {
+                'number': droppable_session.number}
+            self.fields['drop_from_session'].help_text = _(
+                'Your recorded games stand. This cannot be undone.') if games_left == 0 else ngettext(
+                'Your recorded games stand and your %(count)s remaining game is recorded as a win for your opponent. This cannot be undone.',
+                'Your recorded games stand and your %(count)s remaining games are recorded as wins for your opponents. This cannot be undone.',
+                games_left) % {'count': games_left}
+        if not can_leave:
+            del self.fields['leave_league']
+        else:
+            self.fields['leave_league'].label = _(
+                'Leave the league after this session') if droppable_session else _('Leave the league')
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if not cleaned_data.get('drop_from_session') and not cleaned_data.get('leave_league'):
+            raise forms.ValidationError(_('Choose at least one option.'))
+        return cleaned_data
+
+    def wants_to_drop(self):
+        return self.cleaned_data.get('drop_from_session', False)
+
+    def wants_to_leave(self):
+        return self.cleaned_data.get('leave_league', False)
+
+
 class BoxLeagueForm(UniqueNameInPlaygroupForm):
     duplicate_name_message = _('This playgroup already has a box league with that name.')
 
@@ -500,21 +561,32 @@ BoxLeagueTierNameFormSet = forms.formset_factory(
     BoxLeagueTierNameForm, formset=BaseBoxLeagueTierNameFormSet, extra=1, can_delete=True)
 
 
-class BoxProposalResizeForm(forms.Form):
-    box_count = forms.IntegerField(min_value=1, max_value=128, label=_('Boxes this session'))
-
-
 class BoxAddForm(forms.Form):
     level = forms.TypedChoiceField(coerce=int, label=_('Tier'))
 
     def __init__(self, *args, session, **kwargs):
         super().__init__(*args, **kwargs)
-        tier_names_by_level = session.league.get_tier_names_by_level()
-        bottom_level = session.boxes.aggregate(bottom=Max('level'))['bottom'] or 0
+        tiers = list(session.tiers.all())
+        bottom_level = max((tier.level for tier in tiers), default=0)
         self.fields['level'].choices = [
-            (level, session.league.get_tier_name(level, tier_names_by_level))
-            for level in range(1, bottom_level + 1)
+            (tier.level, tier.name) for tier in tiers
         ] + [(bottom_level + 1, _('New bottom tier'))]
+
+
+class BoxTierRenameForm(forms.Form):
+    level = forms.TypedChoiceField(coerce=int, label=_('Tier'))
+    name = forms.CharField(max_length=50, label=_('New name'))
+
+    def __init__(self, *args, session, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['level'].choices = [
+            (tier.level, tier.name) for tier in session.tiers.all()]
+
+    def clean_name(self):
+        name = self.cleaned_data['name'].strip()
+        if not name:
+            raise forms.ValidationError(_('Enter a name for the tier.'))
+        return name
 
 
 class BoxLeagueAddMemberForm(forms.Form):

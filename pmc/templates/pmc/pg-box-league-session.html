@@ -21,12 +21,6 @@
       {% if session.is_completed %}<li>Completed</li>{% endif %}
     {% endif %}
     <li>{{ league.target_box_size }} per box</li>
-    {% if league.promotion_count %}
-      <li>Top {{ league.promotion_count }} move{{ league.promotion_count|pluralize:"s," }} up</li>
-    {% endif %}
-    {% if league.relegation_count %}
-      <li>Bottom {{ league.relegation_count }} move{{ league.relegation_count|pluralize:"s," }} down</li>
-    {% endif %}
     <li>{{ league.session_length_months }}-month sessions</li>
   </ul>
 
@@ -46,9 +40,9 @@
       <div class="next-step__body">
         <p>
           {% if session.is_proposed %}
-            <strong>{{ confirmed_member_ids|length }} player{{ confirmed_member_ids|length|pluralize }} confirmed.</strong>
-            {{ placed_player_count }} placed in {{ box_summaries|length }} box{{ box_summaries|length|pluralize:"es" }}.
-            {% if is_stale_proposal %}<br><span class="text-sm">Results have changed since this plan. Rebalance to use the latest standings.</span>{% endif %}
+            <strong>{{ placed_player_count }} player{{ placed_player_count|pluralize }} placed</strong>
+            in {{ box_summaries|length }} box{{ box_summaries|length|pluralize:"es" }}.
+            {% if is_stale_proposal %}<br><span class="text-sm">Results or players have changed since this plan. Rebalance to use the latest roster and standings.</span>{% endif %}
           {% else %}
             <strong>Organizer tools</strong>
           {% endif %}
@@ -66,13 +60,18 @@
                   class="action-menu__item"
                   hx-post="{% url 'pmc-pg-box-league-rebalance' playgroup.slug league.pk %}"
                   hx-vals='{"tier": "{{ selected_tier.level }}"}'
-                  hx-confirm="Rebalance the boxes using confirmed players only?"
+                  hx-confirm="Place players again from the roster and the current standings? Players you placed by hand go back to their suggested boxes."
                   data-preserve-scroll
-                >Rebalance with confirmed players</button>
-                <button type="button" class="action-menu__item" data-dialog-open="resize-dialog">Change number of boxes&hellip;</button>
+                >Rebalance from current standings</button>
+              {% endif %}
+              {% if session.is_proposed %}
+                <a class="action-menu__item" href="{% url 'pmc-pg-box-league-arrange' playgroup.slug league.pk %}">Arrange boxes</a>
               {% endif %}
               <button type="button" class="action-menu__item" data-dialog-open="place-player-dialog">Place a player&hellip;</button>
               <button type="button" class="action-menu__item" data-dialog-open="add-box-dialog">Add a box&hellip;</button>
+              {% if rename_tier_form.fields.level.choices %}
+                <button type="button" class="action-menu__item" data-dialog-open="rename-tier-dialog">Rename a tier&hellip;</button>
+              {% endif %}
               {% if session.is_proposed %}
                 <button
                   type="button"
@@ -87,63 +86,7 @@
       </div>
     </div>
 
-    {% if resize_form %}
-      <dialog id="resize-dialog" class="dialog" aria-labelledby="resize-dialog-title">
-        <form method="POST" action="{% url 'pmc-pg-box-league-resize' playgroup.slug league.pk %}" data-preserve-scroll>
-          {% csrf_token %}
-          <input type="hidden" name="tier" value="{{ selected_tier.level }}">
-          {% include 'pmc/_dialog-header.html' with title_id='resize-dialog-title' title='Change Number of Boxes' %}
-          <div class="dialog__body">
-            <p class="muted">
-              {{ placed_player_count }} player{{ placed_player_count|pluralize }} placed. At {{ league.target_box_size }} per box, about {{ suggested_box_count }} box{{ suggested_box_count|pluralize:"es" }}.
-            </p>
-            {% include 'pmc/_form-fields.html' with form=resize_form %}
-          </div>
-          <footer class="dialog__footer">
-            <button class="btn btn--ghost" type="button" data-dialog-close>Cancel</button>
-            <button class="btn btn--staff btn--solid" type="submit">Update Boxes</button>
-          </footer>
-        </form>
-      </dialog>
-    {% endif %}
-
-    {% if assignment_form %}
-      <dialog id="place-player-dialog" class="dialog" aria-labelledby="place-player-dialog-title">
-        <form method="POST" action="{% url 'pmc-pg-box-league-assign' playgroup.slug league.pk session.number %}" data-preserve-scroll>
-          {% csrf_token %}
-          <input type="hidden" name="tier" value="{{ selected_tier.level }}">
-          {% include 'pmc/_dialog-header.html' with title_id='place-player-dialog-title' title='Place a Player' %}
-          <div class="dialog__body">
-            <p class="muted text-sm">
-              {% if session.is_active %}Moving a player deletes their unplayed matches in their old box and creates matches in the new one.{% else %}Placing a player also confirms them for this session.{% endif %}
-            </p>
-            {% include 'pmc/_form-fields.html' with form=assignment_form %}
-          </div>
-          <footer class="dialog__footer">
-            <button class="btn btn--ghost" type="button" data-dialog-close>Cancel</button>
-            <button class="btn btn--staff btn--solid" type="submit">Place Player</button>
-          </footer>
-        </form>
-      </dialog>
-    {% endif %}
-
-    {% if add_box_form %}
-      <dialog id="add-box-dialog" class="dialog" aria-labelledby="add-box-dialog-title">
-        <form method="POST" action="{% url 'pmc-pg-box-league-box-add' playgroup.slug league.pk session.number %}" data-preserve-scroll>
-          {% csrf_token %}
-          <input type="hidden" name="tier" value="{{ selected_tier.level }}">
-          {% include 'pmc/_dialog-header.html' with title_id='add-box-dialog-title' title='Add a Box' %}
-          <div class="dialog__body">
-            <p class="muted text-sm">New boxes start empty. Place players into them afterwards.</p>
-            {% include 'pmc/_form-fields.html' with form=add_box_form %}
-          </div>
-          <footer class="dialog__footer">
-            <button class="btn btn--ghost" type="button" data-dialog-close>Cancel</button>
-            <button class="btn btn--staff btn--solid" type="submit">Add Box</button>
-          </footer>
-        </form>
-      </dialog>
-    {% endif %}
+    {% include 'pmc/_box-organizer-dialogs.html' %}
   {% endif %}
 
   {% if session %}

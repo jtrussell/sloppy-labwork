@@ -12,14 +12,15 @@ from django.utils import timezone
 from django.utils.timesince import TIME_STRINGS as TIME_UNIT_STRINGS
 from django.utils.html import avoid_wrapping
 from contextlib import contextmanager
-from itertools import combinations
+from itertools import combinations, count
 from . import ladder_honors
 from . import ladder_notifications
 from .discord_webhooks import validate_discord_webhook_url
 import calendar
 from .box_league_placement import (
-    MINIMUM_PLAYERS_PER_BOX, CompletedBox, boxes_per_level_of, linear_tier_box_counts,
-    movement_for_box, next_session_order, place_into_boxes, pyramid_tier_box_counts, rank_box,
+    MINIMUM_PLAYERS_PER_BOX, CompletedBox, box_movement, linear_tier_box_counts,
+    next_session_members_by_level, occupied_levels_of, place_into_boxes, place_into_shape,
+    pyramid_tier_box_counts, rank_box, relegations_from_box, usable_tier_box_counts,
 )
 from django.dispatch import receiver
 from django.db.models.signals import post_save
@@ -28,7 +29,7 @@ from django.db.models.functions import Cast, Coalesce, Rank
 from django.db.models.lookups import GreaterThan
 from django.conf import settings
 from io import BytesIO
-from collections import namedtuple
+from collections import Counter, namedtuple
 import qrcode
 import boto3
 import hashlib
@@ -3095,7 +3096,9 @@ class BoxLeagueRuleViolation(Exception):
 
 
 BoxStanding = namedtuple('BoxStanding', [
-    'rank', 'member', 'played', 'wins', 'ties', 'losses', 'points', 'is_promoted', 'is_relegated'])
+    'rank', 'member', 'played', 'wins', 'ties', 'losses', 'points', 'is_promoted', 'is_relegated',
+    'is_dropped', 'is_leaving'])
+BoxPlayerOrigin = namedtuple('BoxPlayerOrigin', ['previous_box_name', 'was_dropped'])
 
 
 class BoxSummary(namedtuple('BoxSummary', [
@@ -3137,10 +3140,18 @@ class BoxSummary(namedtuple('BoxSummary', [
         return sum(1 for standing in self.standings if standing.is_relegated)
 
 
-def box_display_name(tier_name, position_in_level, boxes_on_level):
+def box_display_name(tier_name, box_name, boxes_on_level):
     if boxes_on_level == 1:
         return tier_name
-    return f'{tier_name} {chr(ord("A") + position_in_level - 1)}'
+    return f'{tier_name} {box_name}'
+
+
+def default_box_name(position):
+    return chr(ord('A') + position - 1) if position <= 26 else str(position)
+
+
+def first_unused_box_name(taken_names):
+    return next(name for name in map(default_box_name, count(1)) if name not in taken_names)
 
 
 class BoxLeague(models.Model):
@@ -3158,13 +3169,13 @@ class BoxLeague(models.Model):
         max_length=10, choices=Layouts.choices, default=Layouts.LINEAR)
     target_box_size = models.PositiveSmallIntegerField(
         default=5, validators=[MinValueValidator(MINIMUM_PLAYERS_PER_BOX)],
-        help_text=_('Used to suggest how many boxes each session needs. You can add or remove boxes when planning a session.'))
+        help_text=_('Used to suggest how many boxes the first session needs. You can add or remove boxes when planning a session.'))
     promotion_count = models.PositiveSmallIntegerField(
         default=1,
-        help_text=_('How many players move up from each box.'))
+        help_text=_('How many players move up from a new box. Each box can be given its own number.'))
     relegation_count = models.PositiveSmallIntegerField(
         default=1,
-        help_text=_('How many players move down from each box. Doubled where the tier below has twice as many boxes.'))
+        help_text=_('How many players move down from a new box. Each box can be given its own number.'))
     session_length_months = models.PositiveSmallIntegerField(
         default=1, validators=[MinValueValidator(1)],
         help_text=_('Used to suggest the end date of each session.'))
@@ -3196,9 +3207,6 @@ class BoxLeague(models.Model):
         if tier_names_by_level is None:
             tier_names_by_level = self.get_tier_names_by_level()
         return tier_names_by_level.get(level) or BoxLeagueTier.default_name(level)
-
-    def has_unbalanced_movement(self):
-        return self.promotion_count != self.relegation_count
 
     def suggested_box_count(self, player_count):
         return max(1, round(player_count / self.target_box_size))
@@ -3248,8 +3256,6 @@ class BoxLeague(models.Model):
             BoxLeagueMember.objects.create(league=self, member=member)
             proposal = self.get_proposed_session()
             if proposal:
-                BoxSessionConfirmation.objects.get_or_create(
-                    session=proposal, member=member)
                 self._place_in_smallest_bottom_box(proposal, member)
 
     def leave(self, member):
@@ -3258,10 +3264,26 @@ class BoxLeague(models.Model):
             if roster_entry is None:
                 raise BoxLeagueRuleViolation(
                     _('%(name)s is not in this league.') % {'name': member})
-            for session in self.sessions.exclude(status=BoxLeagueSession.SessionStatuses.COMPLETED):
-                self._remove_from_session(session, member)
-                session.confirmations.filter(member=member).delete()
+            BoxAssignment.objects.filter(
+                session__league=self, session__status=BoxLeagueSession.SessionStatuses.PROPOSED, member=member
+            ).delete()
             roster_entry.delete()
+
+    def drop_from_session(self, member, acting_user):
+        with self._locked():
+            session = self.get_active_session()
+            assignment = session.assignments.filter(member=member).first() if session else None
+            if assignment is None:
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s is not playing in the current session.') % {'name': member})
+            if assignment.is_dropped():
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s has already dropped from this session.') % {'name': member})
+            assignment.dropped_on = timezone.now()
+            assignment.save(update_fields=['dropped_on'])
+            for match in self.get_unplayed_matches_involving(session, member):
+                MatchResult.objects.create(
+                    match=match, winner=match.get_opponent(member), is_forfeit=True, recorded_by=acting_user)
 
     def assign_to_box(self, member, box):
         self._ensure_playgroup_member(member)
@@ -3270,6 +3292,9 @@ class BoxLeague(models.Model):
             BoxLeagueMember.objects.get_or_create(league=self, member=member)
             assignment = session.assignments.filter(
                 member=member).select_related('box').first()
+            if assignment and assignment.is_dropped():
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s has dropped from this session and cannot be moved.') % {'name': member})
             if assignment and assignment.box_id == box.pk:
                 return
             if assignment:
@@ -3279,21 +3304,8 @@ class BoxLeague(models.Model):
             else:
                 BoxAssignment.objects.create(
                     session=session, box=box, member=member)
-            if session.is_proposed():
-                BoxSessionConfirmation.objects.get_or_create(
-                    session=session, member=member)
             if session.is_active():
                 self._create_missing_matches(session, box, member)
-
-    def remove_from_session(self, member, session):
-        with self._locked():
-            session = self._require_open_session(session)
-            if not session.assignments.filter(member=member).exists():
-                raise BoxLeagueRuleViolation(
-                    _('%(name)s is not in this session.') % {'name': member})
-            self._remove_from_session(session, member)
-            if session.is_proposed():
-                session.confirmations.filter(member=member).delete()
 
     def plan_next_session(self):
         with self._locked():
@@ -3307,56 +3319,48 @@ class BoxLeague(models.Model):
                 status=BoxLeagueSession.SessionStatuses.PROPOSED,
                 result_fingerprint=active_session.get_result_fingerprint() if active_session else '',
             )
-            self._fill_proposal(proposal, active_session,
-                                self.get_roster_member_ids())
+            self._fill_proposal(proposal)
             return proposal
 
     def rebalance_proposal(self):
         with self._locked():
             proposal = self._require_proposal()
             active_session = self.get_active_session()
-            confirmed_member_ids = set(
-                proposal.confirmations.values_list('member_id', flat=True))
-            participating_member_ids = [
-                member_id for member_id in self.get_roster_member_ids()
-                if member_id in confirmed_member_ids
-            ]
-            proposal.boxes.all().delete()
+            proposal.assignments.all().delete()
             proposal.result_fingerprint = active_session.get_result_fingerprint(
             ) if active_session else ''
             proposal.save(update_fields=['result_fingerprint'])
-            self._fill_proposal(proposal, active_session,
-                                participating_member_ids)
-
-    def resize_proposal(self, box_count):
-        if box_count < 1:
-            raise BoxLeagueRuleViolation(
-                _('A session needs at least one box.'))
-        with self._locked():
-            proposal = self._require_proposal()
-            assigned_member_ids = set(
-                proposal.assignments.values_list('member_id', flat=True))
-            placed_member_ids = [
-                member_id for member_id in self.get_roster_member_ids()
-                if member_id in assigned_member_ids
-            ]
-            proposal.boxes.all().delete()
-            proposal.box_count = box_count
-            proposal.save(update_fields=['box_count'])
-            self._fill_proposal(
-                proposal, self.get_active_session(), placed_member_ids)
+            self._fill_proposal(proposal)
 
     def add_box(self, session, level):
         with self._locked():
             session = self._require_open_session(session)
-            bottom_level = session.boxes.aggregate(
+            bottom_level = session.tiers.aggregate(
                 bottom=models.Max('level'))['bottom'] or 0
             if not 1 <= level <= bottom_level + 1:
                 raise BoxLeagueRuleViolation(
                     _('Choose an existing tier or a new bottom tier.'))
-            last_ordinal = session.boxes.filter(level=level).aggregate(
+            tier, _created = BoxSessionTier.objects.get_or_create(
+                session=session, level=level, defaults={'name': self.get_tier_name(level)})
+            last_ordinal = tier.boxes.aggregate(
                 last=models.Max('ordinal'))['last'] or 0
-            return Box.objects.create(session=session, level=level, ordinal=last_ordinal + 1)
+            return Box.objects.create(
+                session=session,
+                tier=tier,
+                ordinal=last_ordinal + 1,
+                name=first_unused_box_name(set(tier.boxes.values_list('name', flat=True))),
+                promotion_count=self.promotion_count,
+                relegation_count=self.relegation_count,
+            )
+
+    def rename_tier(self, session, level, name):
+        with self._locked():
+            session = self._require_open_session(session)
+            tier = session.tiers.filter(level=level).first()
+            if tier is None:
+                raise BoxLeagueRuleViolation(_('That tier is not in this session.'))
+            tier.name = name
+            tier.save(update_fields=['name'])
 
     def remove_box(self, box):
         with self._locked():
@@ -3383,6 +3387,7 @@ class BoxLeague(models.Model):
                 raise BoxLeagueRuleViolation(
                     _('Place at least one player before starting the session.'))
             proposal.boxes.filter(assignments__isnull=True).delete()
+            proposal.tiers.filter(boxes__isnull=True).delete()
             self.sessions.filter(
                 status=BoxLeagueSession.SessionStatuses.ACTIVE
             ).update(status=BoxLeagueSession.SessionStatuses.COMPLETED)
@@ -3395,20 +3400,9 @@ class BoxLeague(models.Model):
                 self._create_round_robin(box)
             return proposal
 
-    def confirm(self, member):
-        with self._locked():
-            proposal = self._require_proposal()
-            if not self.roster.filter(member=member).exists():
-                raise BoxLeagueRuleViolation(_('Join the league first.'))
-            BoxSessionConfirmation.objects.get_or_create(
-                session=proposal, member=member)
-
-    def withdraw_confirmation(self, member):
-        with self._locked():
-            self._require_proposal().confirmations.filter(member=member).delete()
-
-    def record_result(self, box_match, winner, recorded_by):
+    def record_result(self, box_match, winner, recorded_by, is_forfeit=False):
         self._ensure_participant_or_organizer(box_match.match, recorded_by)
+        self._ensure_forfeit_has_winner(winner, is_forfeit)
         with self._locked():
             box_match = self._reload_box_match_in_active_session(box_match)
             if box_match.match.has_result():
@@ -3416,17 +3410,18 @@ class BoxLeague(models.Model):
                     _('This match already has a result.'))
             self._ensure_winner_in_match(box_match.match, winner)
             MatchResult.objects.create(
-                match=box_match.match, winner=winner, recorded_by=recorded_by)
+                match=box_match.match, winner=winner, is_forfeit=is_forfeit, recorded_by=recorded_by)
 
-    def change_result(self, box_match, winner, acting_user):
+    def change_result(self, box_match, winner, acting_user, is_forfeit=False):
         if not self.is_organizer(acting_user):
             raise PermissionDenied
+        self._ensure_forfeit_has_winner(winner, is_forfeit)
         with self._locked():
             box_match = self._reload_box_match_in_active_session(box_match)
             self._ensure_winner_in_match(box_match.match, winner)
             MatchResult.objects.update_or_create(
                 match=box_match.match,
-                defaults={'winner': winner, 'recorded_by': acting_user},
+                defaults={'winner': winner, 'is_forfeit': is_forfeit, 'recorded_by': acting_user},
             )
 
     def clear_result(self, box_match, acting_user):
@@ -3437,7 +3432,14 @@ class BoxLeague(models.Model):
             if not box_match.match.has_result():
                 raise BoxLeagueRuleViolation(
                     _('This match has no result to clear.'))
+            if self.involves_dropped_player(box_match):
+                raise BoxLeagueRuleViolation(
+                    _('A player in this match has dropped from the session. Change the result instead.'))
             box_match.match.result.delete()
+
+    def involves_dropped_player(self, box_match):
+        return box_match.box.session.assignments.filter(
+            member_id__in=box_match.match.player_ids, dropped_on__isnull=False).exists()
 
     @contextmanager
     def _locked(self):
@@ -3450,8 +3452,62 @@ class BoxLeague(models.Model):
             latest=models.Max('number'))['latest'] or 0
         return latest_number + 1
 
-    def _fill_proposal(self, proposal, active_session, participating_member_ids):
-        completed_boxes = active_session.get_completed_boxes() if active_session else []
+    def _fill_proposal(self, proposal):
+        previous_session = proposal.get_previous_session()
+        participating_member_ids = self.get_roster_member_ids()
+        if not proposal.boxes.exists():
+            proposal.tiers.all().delete()
+            if previous_session:
+                self._copy_shape(previous_session, proposal)
+            else:
+                self._create_starting_shape(proposal, len(participating_member_ids))
+        if previous_session:
+            self._place_by_movement(proposal, previous_session, participating_member_ids)
+        else:
+            self._place_evenly(proposal, participating_member_ids)
+
+    def _create_starting_shape(self, proposal, player_count):
+        if not player_count:
+            return
+        tier_box_counts = usable_tier_box_counts(
+            self.tier_box_counts_for(self.suggested_box_count(player_count)), player_count)
+        tier_names_by_level = self.get_tier_names_by_level()
+        for level, boxes_on_level in enumerate(tier_box_counts, start=1):
+            tier = BoxSessionTier.objects.create(
+                session=proposal, level=level, name=self.get_tier_name(level, tier_names_by_level))
+            is_bottom_level = level == len(tier_box_counts)
+            relegation_count = self.relegation_count if is_bottom_level else relegations_from_box(
+                self.relegation_count, boxes_on_level, tier_box_counts[level])
+            Box.objects.bulk_create([
+                Box(
+                    session=proposal,
+                    tier=tier,
+                    ordinal=position,
+                    name=default_box_name(position),
+                    promotion_count=self.promotion_count,
+                    relegation_count=relegation_count,
+                )
+                for position in range(1, boxes_on_level + 1)
+            ])
+
+    def _copy_shape(self, source_session, proposal):
+        for source_tier in source_session.tiers.prefetch_related('boxes'):
+            tier = BoxSessionTier.objects.create(
+                session=proposal, level=source_tier.level, name=source_tier.name)
+            Box.objects.bulk_create([
+                Box(
+                    session=proposal,
+                    tier=tier,
+                    ordinal=source_box.ordinal,
+                    name=source_box.name,
+                    promotion_count=source_box.promotion_count,
+                    relegation_count=source_box.relegation_count,
+                )
+                for source_box in source_tier.boxes.all()
+            ])
+
+    def _place_by_movement(self, proposal, previous_session, participating_member_ids):
+        completed_boxes = previous_session.get_completed_boxes()
         participating = set(participating_member_ids)
         departing_member_ids = [
             member_id
@@ -3459,23 +3515,33 @@ class BoxLeague(models.Model):
             for member_id in completed_box.ranked_member_ids
             if member_id not in participating
         ]
-        ordered_member_ids = next_session_order(
+        members_by_level = next_session_members_by_level(
             completed_boxes,
-            self.promotion_count,
-            self.relegation_count,
             departing_member_ids,
             participating_member_ids,
+            previous_session.get_dropped_member_ids(),
         )
-        box_count = proposal.box_count or self.suggested_box_count(
-            len(ordered_member_ids))
-        tier_box_counts = self.tier_box_counts_for(box_count)
+        boxes_by_level = proposal.get_boxes_by_level()
+        member_ids_by_level = place_into_shape(
+            members_by_level, {level: len(boxes) for level, boxes in boxes_by_level.items()})
+        for level, member_ids_by_box in member_ids_by_level.items():
+            for box, member_ids in zip(boxes_by_level[level], member_ids_by_box):
+                self._assign_members(proposal, box, member_ids)
+
+    def _place_evenly(self, proposal, ordered_member_ids):
+        boxes_by_level = proposal.get_boxes_by_level()
+        occupied_levels = sorted(boxes_by_level)
+        tier_box_counts = [len(boxes_by_level[level]) for level in occupied_levels]
         for proposed_box in place_into_boxes(ordered_member_ids, tier_box_counts):
-            box = Box.objects.create(
-                session=proposal, level=proposed_box.level, ordinal=proposed_box.ordinal)
-            BoxAssignment.objects.bulk_create([
-                BoxAssignment(session=proposal, box=box, member_id=member_id)
-                for member_id in proposed_box.member_ids
-            ])
+            box = boxes_by_level[occupied_levels[proposed_box.level - 1]][proposed_box.ordinal - 1]
+            self._assign_members(proposal, box, proposed_box.member_ids)
+
+    @staticmethod
+    def _assign_members(proposal, box, member_ids):
+        BoxAssignment.objects.bulk_create([
+            BoxAssignment(session=proposal, box=box, member_id=member_id)
+            for member_id in member_ids
+        ])
 
     def _create_round_robin(self, box):
         member_ids = list(box.assignments.order_by(
@@ -3484,8 +3550,8 @@ class BoxLeague(models.Model):
             self._create_box_match(box, player_one_id, player_two_id)
 
     def _create_missing_matches(self, session, box, member):
-        opponent_ids = box.assignments.exclude(
-            member=member).order_by('pk').values_list('member_id', flat=True)
+        opponent_ids = box.assignments.exclude(member=member).filter(
+            dropped_on__isnull=True).order_by('pk').values_list('member_id', flat=True)
         session_matches = Match.objects.filter(box_match__box__session=session)
         already_paired_ids = set(
             session_matches.filter(player_one=member).values_list(
@@ -3506,20 +3572,19 @@ class BoxLeague(models.Model):
     def _place_in_smallest_bottom_box(self, proposal, member):
         bottom_level_boxes = proposal.boxes.annotate(
             player_count=Count('assignments')
-        ).order_by('-level', 'player_count', 'ordinal')
+        ).order_by('-tier__level', 'player_count', 'ordinal')
         smallest_bottom_box = bottom_level_boxes.first()
         if smallest_bottom_box is None or proposal.assignments.filter(member=member).exists():
             return
         BoxAssignment.objects.create(
             session=proposal, box=smallest_bottom_box, member=member)
 
-    def _remove_from_session(self, session, member):
-        assignment = session.assignments.filter(
-            member=member).select_related('box').first()
-        if assignment is None:
-            return
-        self._delete_unplayed_matches(assignment.box, member)
-        assignment.delete()
+    def get_unplayed_matches_involving(self, session, member):
+        return Match.objects.filter(
+            box_match__box__session=session, result__isnull=True
+        ).filter(
+            Q(player_one=member) | Q(player_two=member)
+        ).select_related('player_one', 'player_two')
 
     def _delete_unplayed_matches(self, box, member):
         Match.objects.filter(
@@ -3562,6 +3627,11 @@ class BoxLeague(models.Model):
                                 match.player_two.user_id)
         if user.pk not in participant_user_ids and not self.is_organizer(user):
             raise PermissionDenied
+
+    @staticmethod
+    def _ensure_forfeit_has_winner(winner, is_forfeit):
+        if is_forfeit and winner is None:
+            raise BoxLeagueRuleViolation(_('A forfeit needs a winner.'))
 
     @staticmethod
     def _ensure_winner_in_match(match, winner):
@@ -3626,9 +3696,6 @@ class BoxLeagueSession(models.Model):
     started_on = models.DateTimeField(default=None, null=True, blank=True)
     result_fingerprint = models.CharField(
         max_length=64, default='', blank=True)
-    box_count = models.PositiveSmallIntegerField(
-        default=None, null=True, blank=True,
-        help_text=_('Set when an organizer chooses the number of boxes; otherwise it follows the target box size.'))
 
     class Meta:
         ordering = ['number']
@@ -3659,8 +3726,44 @@ class BoxLeagueSession(models.Model):
     def get_next_session(self):
         return self.league.sessions.filter(number__gt=self.number).order_by('number').first()
 
-    def get_confirmed_member_ids(self):
-        return set(self.confirmations.values_list('member_id', flat=True))
+    def get_dropped_member_ids(self):
+        return set(self.assignments.filter(dropped_on__isnull=False).values_list('member_id', flat=True))
+
+    def get_leaving_member_ids(self):
+        if not self.is_active():
+            return set()
+        assigned_member_ids = set(self.assignments.values_list('member_id', flat=True))
+        return assigned_member_ids - set(self.league.get_roster_member_ids())
+
+    def get_boxes_by_level(self):
+        boxes_by_level = {}
+        for box in self.boxes.all():
+            boxes_by_level.setdefault(box.level, []).append(box)
+        return boxes_by_level
+
+    def get_box_names_by_id(self):
+        return {
+            box.pk: box_display_name(box.tier.name, box.name, len(boxes_on_level))
+            for boxes_on_level in self.get_boxes_by_level().values()
+            for box in boxes_on_level
+        }
+
+    def get_player_origins_by_member_id(self):
+        previous_session = self.get_previous_session()
+        previous_box_names_by_id = previous_session.get_box_names_by_id() if previous_session else {}
+        previous_placements_by_member_id = {
+            member_id: (previous_box_names_by_id[box_id], dropped_on is not None)
+            for member_id, box_id, dropped_on in (
+                previous_session.assignments.values_list('member_id', 'box_id', 'dropped_on')
+                if previous_session else [])
+        }
+        earlier_member_ids = set(BoxAssignment.objects.filter(
+            session__league=self.league, session__number__lt=self.number
+        ).values_list('member_id', flat=True))
+        return {
+            member_id: BoxPlayerOrigin(*previous_placements_by_member_id.get(member_id, (None, False)))
+            for member_id in earlier_member_ids
+        }
 
     def get_result_fingerprint(self):
         results = sorted(MatchResult.objects.filter(
@@ -3668,7 +3771,10 @@ class BoxLeagueSession(models.Model):
         ).values_list('match_id', 'winner_id'))
         assignments = sorted(
             self.assignments.values_list('box_id', 'member_id'))
-        return hashlib.sha256(repr((results, assignments)).encode()).hexdigest()
+        dropped_member_ids = sorted(self.get_dropped_member_ids())
+        roster_member_ids = sorted(self.league.get_roster_member_ids())
+        return hashlib.sha256(
+            repr((results, assignments, dropped_member_ids, roster_member_ids)).encode()).hexdigest()
 
     def is_stale_proposal(self):
         if not self.is_proposed():
@@ -3679,27 +3785,31 @@ class BoxLeagueSession(models.Model):
 
     def get_completed_boxes(self):
         return [
-            CompletedBox(box.level, box.ordinal, [
-                         player.member_id for player in ranked_players])
+            CompletedBox(
+                box.level, box.ordinal, [player.member_id for player in ranked_players],
+                box.promotion_count, box.relegation_count)
             for box, ranked_players, _box_matches in self._rank_boxes()
         ]
 
     def get_box_summaries(self, viewer_member=None):
-        tier_names_by_level = self.league.get_tier_names_by_level()
         ranked_boxes = self._rank_boxes()
-        boxes_per_level = boxes_per_level_of(
-            [CompletedBox(box.level, box.ordinal, [])
-             for box, _ranked, _matches in ranked_boxes]
-        ) if ranked_boxes else []
+        boxes = [box for box, _ranked, _matches in ranked_boxes]
+        occupied_levels = occupied_levels_of(boxes)
+        boxes_on_level = Counter(box.level for box in boxes)
         members_by_id = {
             assignment.member_id: assignment.member
             for assignment in self.assignments.select_related('member__user__pmc_profile__avatar')
         }
+        dropped_member_ids = self.get_dropped_member_ids()
+        leaving_member_ids = self.get_leaving_member_ids() - dropped_member_ids
         summaries = []
         for box, ranked_players, box_matches in ranked_boxes:
-            promoted_count, relegated_count = movement_for_box(
-                len(ranked_players), box.level, boxes_per_level,
-                self.league.promotion_count, self.league.relegation_count)
+            promoted_member_ids, relegated_member_ids = box_movement(
+                [player.member_id for player in ranked_players
+                 if player.member_id not in dropped_member_ids | leaving_member_ids],
+                box.promotion_count, box.relegation_count,
+                has_tier_above=box.level > occupied_levels[0],
+                has_tier_below=box.level < occupied_levels[-1])
             show_zones = not self.is_proposed()
             standings = [
                 BoxStanding(
@@ -3710,21 +3820,16 @@ class BoxLeagueSession(models.Model):
                     ties=player.ties,
                     losses=player.losses,
                     points=player.points,
-                    is_promoted=show_zones and player.rank <= promoted_count,
-                    is_relegated=show_zones and player.rank > len(
-                        ranked_players) - relegated_count,
+                    is_promoted=show_zones and player.member_id in promoted_member_ids,
+                    is_relegated=show_zones and player.member_id in relegated_member_ids,
+                    is_dropped=player.member_id in dropped_member_ids,
+                    is_leaving=player.member_id in leaving_member_ids,
                 )
                 for player in ranked_players
             ]
-            position_in_level = sum(
-                1 for earlier_summary in summaries if earlier_summary.box.level == box.level) + 1
             summaries.append(BoxSummary(
                 box=box,
-                name=box_display_name(
-                    self.league.get_tier_name(box.level, tier_names_by_level),
-                    position_in_level,
-                    boxes_per_level[box.level - 1],
-                ),
+                name=box_display_name(box.tier.name, box.name, boxes_on_level[box.level]),
                 standings=standings,
                 box_matches=box_matches,
                 is_viewer_box=viewer_member is not None and any(
@@ -3764,22 +3869,56 @@ class BoxLeagueSession(models.Model):
         return ranked_boxes
 
 
-class Box(models.Model):
+class BoxSessionTier(models.Model):
     session = models.ForeignKey(
-        BoxLeagueSession, on_delete=models.CASCADE, related_name='boxes')
+        BoxLeagueSession, on_delete=models.CASCADE, related_name='tiers')
     level = models.PositiveSmallIntegerField()
-    ordinal = models.PositiveSmallIntegerField()
+    name = models.CharField(max_length=50)
 
     class Meta:
-        verbose_name_plural = 'Boxes'
-        ordering = ['level', 'ordinal']
+        ordering = ['level']
         constraints = [
-            UniqueConstraint(fields=['session', 'level', 'ordinal'],
-                             name='unique_box_position_per_session'),
+            UniqueConstraint(fields=['session', 'level'],
+                             name='unique_box_session_tier_level'),
         ]
 
     def __str__(self):
-        return f'{self.session} - Level {self.level} Box {self.ordinal}'
+        return f'{self.session} - {self.name}'
+
+
+class BoxManager(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().select_related('tier')
+
+
+class Box(models.Model):
+    session = models.ForeignKey(
+        BoxLeagueSession, on_delete=models.CASCADE, related_name='boxes')
+    tier = models.ForeignKey(
+        BoxSessionTier, on_delete=models.CASCADE, related_name='boxes')
+    ordinal = models.PositiveSmallIntegerField()
+    name = models.CharField(max_length=50, default='A')
+    promotion_count = models.PositiveSmallIntegerField(
+        default=1, help_text=_('How many players move up from this box.'))
+    relegation_count = models.PositiveSmallIntegerField(
+        default=1, help_text=_('How many players move down from this box.'))
+
+    objects = BoxManager()
+
+    class Meta:
+        verbose_name_plural = 'Boxes'
+        ordering = ['tier__level', 'ordinal']
+        constraints = [
+            UniqueConstraint(fields=['tier', 'ordinal'],
+                             name='unique_box_ordinal_per_tier'),
+        ]
+
+    def __str__(self):
+        return f'{self.session} - {self.tier.name} {self.name}'
+
+    @property
+    def level(self):
+        return self.tier.level
 
     def tiebreak_key(self, member_id):
         return hashlib.sha256(f'{self.pk}:{member_id}'.encode()).hexdigest()
@@ -3792,6 +3931,7 @@ class BoxAssignment(models.Model):
         Box, on_delete=models.CASCADE, related_name='assignments')
     member = models.ForeignKey(
         PlaygroupMember, on_delete=models.CASCADE, related_name='box_assignments')
+    dropped_on = models.DateTimeField(default=None, null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -3802,22 +3942,8 @@ class BoxAssignment(models.Model):
     def __str__(self):
         return f'{self.box} - {self.member}'
 
-
-class BoxSessionConfirmation(models.Model):
-    session = models.ForeignKey(
-        BoxLeagueSession, on_delete=models.CASCADE, related_name='confirmations')
-    member = models.ForeignKey(
-        PlaygroupMember, on_delete=models.CASCADE, related_name='+')
-    confirmed_on = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        constraints = [
-            UniqueConstraint(fields=['session', 'member'],
-                             name='unique_box_session_confirmation'),
-        ]
-
-    def __str__(self):
-        return f'{self.session} - {self.member}'
+    def is_dropped(self):
+        return self.dropped_on is not None
 
 
 class BoxMatch(models.Model):

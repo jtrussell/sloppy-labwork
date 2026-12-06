@@ -1,0 +1,55 @@
+{% if assignment_form %}
+  <dialog id="place-player-dialog" class="dialog" aria-labelledby="place-player-dialog-title">
+    <form method="POST" action="{% url 'pmc-pg-box-league-assign' playgroup.slug league.pk session.number %}" data-preserve-scroll data-box-board-form>
+      {% csrf_token %}
+      {% include 'pmc/_box-organizer-return.html' %}
+      {% include 'pmc/_dialog-header.html' with title_id='place-player-dialog-title' title='Place a Player' %}
+      <div class="dialog__body">
+        <p class="muted text-sm">
+          {% if session.is_active %}Moving a player deletes their unplayed matches in their old box and creates matches in the new one.{% else %}Moves here last until the boxes are rebalanced.{% endif %}
+        </p>
+        {% include 'pmc/_form-fields.html' with form=assignment_form %}
+      </div>
+      <footer class="dialog__footer">
+        <button class="btn btn--ghost" type="button" data-dialog-close>Cancel</button>
+        <button class="btn btn--staff btn--solid" type="submit">Place Player</button>
+      </footer>
+    </form>
+  </dialog>
+{% endif %}
+
+{% if add_box_form %}
+  <dialog id="add-box-dialog" class="dialog" aria-labelledby="add-box-dialog-title">
+    <form method="POST" action="{% url 'pmc-pg-box-league-box-add' playgroup.slug league.pk session.number %}" data-preserve-scroll>
+      {% csrf_token %}
+      {% include 'pmc/_box-organizer-return.html' %}
+      {% include 'pmc/_dialog-header.html' with title_id='add-box-dialog-title' title='Add a Box' %}
+      <div class="dialog__body">
+        <p class="muted text-sm">New boxes start empty. Place players into them afterwards.</p>
+        {% include 'pmc/_form-fields.html' with form=add_box_form %}
+      </div>
+      <footer class="dialog__footer">
+        <button class="btn btn--ghost" type="button" data-dialog-close>Cancel</button>
+        <button class="btn btn--staff btn--solid" type="submit">Add Box</button>
+      </footer>
+    </form>
+  </dialog>
+{% endif %}
+
+{% if rename_tier_form.fields.level.choices %}
+  <dialog id="rename-tier-dialog" class="dialog" aria-labelledby="rename-tier-dialog-title">
+    <form method="POST" action="{% url 'pmc-pg-box-league-tier-rename' playgroup.slug league.pk session.number %}" data-preserve-scroll>
+      {% csrf_token %}
+      {% include 'pmc/_box-organizer-return.html' %}
+      {% include 'pmc/_dialog-header.html' with title_id='rename-tier-dialog-title' title='Rename a Tier' %}
+      <div class="dialog__body">
+        <p class="muted text-sm">The new name applies to this session and is carried into the sessions planned after it.</p>
+        {% include 'pmc/_form-fields.html' with form=rename_tier_form %}
+      </div>
+      <footer class="dialog__footer">
+        <button class="btn btn--ghost" type="button" data-dialog-close>Cancel</button>
+        <button class="btn btn--staff btn--solid" type="submit">Rename Tier</button>
+      </footer>
+    </form>
+  </dialog>
+{% endif %}

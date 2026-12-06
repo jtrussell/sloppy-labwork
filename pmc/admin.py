@@ -21,7 +21,7 @@ from .models import EventResultDeck
 from .models import Ladder, LadderEntry, LadderChallenge, Match, MatchResult
 from .models import Feature, PlaygroupFeature
 from .models import BoxLeague, BoxLeagueTier, BoxLeagueMember, BoxLeagueSession
-from .models import Box, BoxAssignment, BoxSessionConfirmation, BoxMatch
+from .models import Box, BoxAssignment, BoxMatch
 
 
 class PlaygroupAdmin(admin.ModelAdmin):
@@ -347,7 +347,7 @@ class BoxLeagueAdmin(admin.ModelAdmin):
 
 
 class BoxLeagueSessionAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('league', 'number', 'status', 'box_count', 'starts_on', 'ends_on')
+    list_display = ('league', 'number', 'status', 'starts_on', 'ends_on')
     list_filter = ('status',)
     search_fields = ['league__name']
 
@@ -358,16 +358,13 @@ class BoxLeagueMemberAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
 
 
 class BoxAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('session', 'level', 'ordinal')
+    list_display = ('session', 'tier', 'name', 'ordinal')
+    list_select_related = ('session__league', 'tier__session__league')
 
 
 class BoxAssignmentAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('session', 'box', 'member')
+    list_display = ('session', 'box', 'member', 'dropped_on')
     search_fields = ['member__user__username']
-
-
-class BoxSessionConfirmationAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('session', 'member', 'confirmed_on')
 
 
 class BoxMatchAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
@@ -379,7 +376,6 @@ admin.site.register(BoxLeagueSession, BoxLeagueSessionAdmin)
 admin.site.register(BoxLeagueMember, BoxLeagueMemberAdmin)
 admin.site.register(Box, BoxAdmin)
 admin.site.register(BoxAssignment, BoxAssignmentAdmin)
-admin.site.register(BoxSessionConfirmation, BoxSessionConfirmationAdmin)
 admin.site.register(BoxMatch, BoxMatchAdmin)
 admin.site.register(Feature, FeatureAdmin)
 admin.site.register(PlaygroupFeature, PlaygroupFeatureAdmin)

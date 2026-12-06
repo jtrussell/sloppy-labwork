@@ -1,0 +1,117 @@
+{% extends "pmc/_base.html" %}
+{% load static %}
+
+{% block extra_head %}
+  <link rel="stylesheet" href="{% static 'pmc/css/drag-drop.css' %}">
+  <link rel="stylesheet" href="{% static 'pmc/css/box-league.css' %}">
+{% endblock %}
+
+{% block staff_strip %}{% include 'pmc/_staff-strip.html' %}{% endblock %}
+
+{% block content %}
+  <div class="page-header">
+    <h1>Arrange Boxes</h1>
+    <a href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk session.number %}">View proposal</a>
+  </div>
+  <p class="subheading">{{ league.name }} &middot; Session {{ session.number }} (Proposed)</p>
+
+  <div class="card card--staff">
+    <p class="staff-tag">Staff</p>
+    <div class="next-step__body">
+      <p>
+        <strong>{{ placed_player_count }} player{{ placed_player_count|pluralize }} placed.</strong>
+        Drag a player onto a box, or use Move. Each move is saved right away.
+        {% if is_stale_proposal %}<br><span class="text-sm">Results or players have changed since this plan. Reset to use the latest roster and standings.</span>{% endif %}
+      </p>
+      <div class="next-step__actions">
+        <a class="btn btn--staff btn--solid" href="{% url 'pmc-pg-box-league-start' playgroup.slug league.pk %}">Start Session</a>
+        <details class="action-menu" data-menu>
+          <summary class="action-menu__trigger action-menu__trigger--staff" aria-label="Organizer actions">{% include 'pmc/_icon.html' with name='more' %}</summary>
+          <div class="action-menu__list">
+            <button
+              type="button"
+              class="action-menu__item"
+              hx-post="{% url 'pmc-pg-box-league-rebalance' playgroup.slug league.pk %}"
+              hx-vals='{"return_to": "{{ return_to }}"}'
+              hx-confirm="Reset the boxes to the suggested placement? Players you placed by hand go back to their suggested boxes."
+              data-preserve-scroll
+            >Reset to suggested placement</button>
+            <button type="button" class="action-menu__item" data-dialog-open="place-player-dialog">Place a player&hellip;</button>
+            <button type="button" class="action-menu__item" data-dialog-open="add-box-dialog">Add a box&hellip;</button>
+            {% if rename_tier_form.fields.level.choices %}
+              <button type="button" class="action-menu__item" data-dialog-open="rename-tier-dialog">Rename a tier&hellip;</button>
+            {% endif %}
+          </div>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <div class="stack" data-box-board>
+    {% if waiting_players %}
+      <section class="stack">
+        <div class="section-heading">
+          <h2>Not Placed</h2>
+          <span class="subheading">{{ waiting_players|length }} player{{ waiting_players|length|pluralize }}</span>
+        </div>
+        <div class="card">
+          <ul class="list">
+            {% for board_player in waiting_players %}
+              {% include 'pmc/_box-board-player.html' %}
+            {% endfor %}
+          </ul>
+        </div>
+      </section>
+    {% endif %}
+
+    {% for board_tier in board_tiers %}
+      <section class="stack">
+        <div class="section-heading">
+          <h2>{{ board_tier.name }}</h2>
+          <span class="subheading">{{ board_tier.boxes|length }} box{{ board_tier.boxes|length|pluralize:"es" }}</span>
+        </div>
+        <div class="grid box-tier">
+          {% for board_box in board_tier.boxes %}
+            <div class="card box-board__box" data-box-id="{{ board_box.summary.box.pk }}">
+              <div class="card__header">
+                <h3 class="card__title">{{ board_box.summary.name }}</h3>
+                {% if board_box.players %}
+                  <span class="subheading">{{ board_box.players|length }} player{{ board_box.players|length|pluralize }}</span>
+                {% else %}
+                  <details class="action-menu" data-menu>
+                    <summary class="action-menu__trigger action-menu__trigger--staff" aria-label="Actions for {{ board_box.summary.name }}">{% include 'pmc/_icon.html' with name='more' %}</summary>
+                    <div class="action-menu__list">
+                      <button
+                        type="button"
+                        class="action-menu__item action-menu__item--danger"
+                        hx-post="{% url 'pmc-pg-box-league-box-remove' playgroup.slug league.pk session.number board_box.summary.box.pk %}"
+                        hx-vals='{"return_to": "{{ return_to }}"}'
+                        hx-confirm="Remove the empty box {{ board_box.summary.name }}?"
+                        data-preserve-scroll
+                      >Remove box</button>
+                    </div>
+                  </details>
+                {% endif %}
+              </div>
+              <ul class="list">
+                {% for board_player in board_box.players %}
+                  {% include 'pmc/_box-board-player.html' %}
+                {% empty %}
+                  <li class="muted">No players in this box.</li>
+                {% endfor %}
+              </ul>
+            </div>
+          {% endfor %}
+        </div>
+      </section>
+    {% empty %}
+      <div class="card muted">No boxes in this session.</div>
+    {% endfor %}
+  </div>
+
+  {% include 'pmc/_box-organizer-dialogs.html' %}
+{% endblock %}
+
+{% block extra_body %}
+  <script src="{% static 'pmc/scripts/box-board.js' %}"></script>
+{% endblock %}

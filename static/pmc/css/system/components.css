@@ -1830,6 +1830,10 @@ a.list__item:hover .list__title {
   padding: var(--space-2) var(--space-1);
 }
 
+.table--dense :is(th, td):first-child {
+  padding-left: var(--space-2);
+}
+
 .table--selectable tbody tr:hover > td {
   background-color: var(--color-surface-raised);
 }

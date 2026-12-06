@@ -5,14 +5,6 @@
 {% block content %}
   {% if league %}
     {% include 'pmc/_box-league-manage-tabs.html' %}
-    {% if league.has_unbalanced_movement %}
-      <div class="notice notice--staff staff-only">
-        <p>
-          {% if league.promotion_count > league.relegation_count %}More players move up than down each session.{% else %}More players move down than up each session.{% endif %}
-          Boxes are evened out when the next session is planned, so some players may stay in their tier.
-        </p>
-      </div>
-    {% endif %}
   {% else %}
     <h1>New Box League</h1>
   {% endif %}
@@ -31,7 +23,8 @@
         <h2 class="card__title">Tier Names</h2>
         <p class="muted">
           Name tiers from the top down, e.g. Gold, Silver, Bronze. Unnamed tiers show as
-          "Tier 2", "Tier 3" and so on. Each session's boxes follow the layout and players per box.
+          "Tier 2", "Tier 3" and so on. These names are given to the first session's tiers and to
+          tiers added later.
         </p>
         {{ tier_formset.management_form }}
         <div class="table-wrap">

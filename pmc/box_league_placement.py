@@ -4,7 +4,8 @@ from collections import deque, namedtuple
 
 MINIMUM_PLAYERS_PER_BOX = 2
 
-CompletedBox = namedtuple('CompletedBox', ['level', 'ordinal', 'ranked_member_ids'])
+CompletedBox = namedtuple(
+    'CompletedBox', ['level', 'ordinal', 'ranked_member_ids', 'promotion_count', 'relegation_count'])
 ProposedBox = namedtuple('ProposedBox', ['level', 'ordinal', 'member_ids'])
 RankedPlayer = namedtuple('RankedPlayer', ['member_id', 'rank', 'played', 'wins', 'ties', 'losses', 'points'])
 
@@ -46,47 +47,48 @@ def relegations_from_box(relegation_count, boxes_on_level, boxes_on_level_below)
     return math.ceil(relegation_count * boxes_on_level_below / boxes_on_level)
 
 
-def movement_for_box(rank_count, level, boxes_per_level, promotion_count, relegation_count):
-    bottom_level = len(boxes_per_level)
-    promoted_count = min(promotion_count, rank_count) if level > 1 else 0
+def movement_for_box(rank_count, promotion_count, relegation_count, has_tier_above, has_tier_below):
+    promoted_count = min(promotion_count, rank_count) if has_tier_above else 0
     relegated_count = 0
-    if level < bottom_level:
+    if has_tier_below:
         box_winner_stays = rank_count - 1
-        relegated_count = max(0, min(
-            relegations_from_box(relegation_count, boxes_per_level[level - 1], boxes_per_level[level]),
-            rank_count - promoted_count,
-            box_winner_stays,
-        ))
+        relegated_count = max(0, min(relegation_count, rank_count - promoted_count, box_winner_stays))
     return promoted_count, relegated_count
 
 
-def boxes_per_level_of(completed_boxes):
-    bottom_level = max(box.level for box in completed_boxes)
-    return [
-        sum(1 for box in completed_boxes if box.level == level)
-        for level in range(1, bottom_level + 1)
-    ]
+def box_movement(staying_member_ids, promotion_count, relegation_count, has_tier_above, has_tier_below):
+    promoted_count, relegated_count = movement_for_box(
+        len(staying_member_ids), promotion_count, relegation_count, has_tier_above, has_tier_below)
+    first_relegated_index = len(staying_member_ids) - relegated_count
+    return set(staying_member_ids[:promoted_count]), set(staying_member_ids[first_relegated_index:])
 
 
-def next_session_order(completed_boxes, promotion_count, relegation_count, departing_member_ids=(), joining_member_ids=()):
+def occupied_levels_of(boxes):
+    return sorted({box.level for box in boxes})
+
+
+def next_session_members_by_level(
+        completed_boxes, departing_member_ids=(), joining_member_ids=(), dropped_member_ids=()):
     departing = set(departing_member_ids)
+    outside_movement = departing | set(dropped_member_ids)
+    occupied_levels = occupied_levels_of(completed_boxes) or [1]
     priorities = []
-    bottom_level = 1
-    if completed_boxes:
-        boxes_per_level = boxes_per_level_of(completed_boxes)
-        bottom_level = len(boxes_per_level)
-        for box in completed_boxes:
-            remaining_ids = [member_id for member_id in box.ranked_member_ids if member_id not in departing]
-            promoted_count, relegated_count = movement_for_box(
-                len(remaining_ids), box.level, boxes_per_level, promotion_count, relegation_count)
-            for rank_index, member_id in enumerate(remaining_ids):
-                if rank_index < promoted_count:
-                    target_level, arrival = box.level - 1, ARRIVED_BY_PROMOTION
-                elif rank_index >= len(remaining_ids) - relegated_count:
-                    target_level, arrival = box.level + 1, ARRIVED_BY_RELEGATION
-                else:
-                    target_level, arrival = box.level, STAYED_ON_LEVEL
-                priorities.append((target_level, arrival, rank_index, box.ordinal, member_id))
+    for box in completed_boxes:
+        level_index = occupied_levels.index(box.level)
+        has_tier_above = level_index > 0
+        has_tier_below = level_index < len(occupied_levels) - 1
+        remaining_ids = [
+            member_id for member_id in box.ranked_member_ids if member_id not in outside_movement]
+        promoted_ids, relegated_ids = box_movement(
+            remaining_ids, box.promotion_count, box.relegation_count, has_tier_above, has_tier_below)
+        for rank_index, member_id in enumerate(remaining_ids):
+            if member_id in promoted_ids:
+                target_level, arrival = occupied_levels[level_index - 1], ARRIVED_BY_PROMOTION
+            elif member_id in relegated_ids:
+                target_level, arrival = occupied_levels[level_index + 1], ARRIVED_BY_RELEGATION
+            else:
+                target_level, arrival = box.level, STAYED_ON_LEVEL
+            priorities.append((target_level, arrival, rank_index, box.ordinal, member_id))
 
     already_placed = {priority[-1] for priority in priorities}
     newcomers = [
@@ -94,9 +96,30 @@ def next_session_order(completed_boxes, promotion_count, relegation_count, depar
         if member_id not in already_placed and member_id not in departing
     ]
     for join_index, member_id in enumerate(newcomers):
-        priorities.append((bottom_level, NEWLY_JOINED, join_index, 0, member_id))
+        priorities.append((occupied_levels[-1], NEWLY_JOINED, join_index, 0, member_id))
 
-    return [priority[-1] for priority in sorted(priorities)]
+    members_by_level = {}
+    for target_level, _arrival, _rank_index, _ordinal, member_id in sorted(priorities):
+        members_by_level.setdefault(target_level, []).append(member_id)
+    return members_by_level
+
+
+def landing_level(target_level, occupied_levels):
+    return next((level for level in occupied_levels if level >= target_level), occupied_levels[-1])
+
+
+def place_into_shape(members_by_level, box_counts_by_level):
+    occupied_levels = sorted(level for level, box_count in box_counts_by_level.items() if box_count)
+    if not occupied_levels:
+        return {}
+    landing_member_ids = {level: [] for level in occupied_levels}
+    for target_level in sorted(members_by_level):
+        landing_member_ids[landing_level(target_level, occupied_levels)].extend(members_by_level[target_level])
+    return {
+        level: deal_in_snake_order(
+            member_ids, even_box_sizes(len(member_ids), box_counts_by_level[level]))
+        for level, member_ids in landing_member_ids.items()
+    }
 
 
 def usable_tier_box_counts(tier_box_counts, player_count):

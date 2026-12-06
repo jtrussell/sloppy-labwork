@@ -7,8 +7,6 @@
         {% if not session.is_proposed %}
           <th class="n">Pts</th>
           <th class="n table__wide">W-T-L</th>
-        {% else %}
-          <th>Status</th>
         {% endif %}
       </tr>
     </thead>
@@ -23,6 +21,7 @@
                 <a class="player__name" href="{% url 'pmc-pg-member-detail' playgroup.slug standing.member.user.username %}">{{ standing.member }}</a>
                 {% if standing.is_promoted %}<span class="player__note">Moving up</span>{% endif %}
                 {% if standing.is_relegated %}<span class="player__note">Moving down</span>{% endif %}
+                {% if standing.is_dropped %}<span class="player__note">Dropped</span>{% elif standing.is_leaving %}<span class="player__note">Leaving</span>{% endif %}
                 {% if not session.is_proposed %}
                   <span class="player__note table__narrow">{{ standing.wins }}-{{ standing.ties }}-{{ standing.losses }}</span>
                 {% endif %}
@@ -32,19 +31,11 @@
           {% if not session.is_proposed %}
             <td class="n">{{ standing.points }}</td>
             <td class="n table__wide">{{ standing.wins }}-{{ standing.ties }}-{{ standing.losses }}</td>
-          {% else %}
-            <td>
-              {% if standing.member.pk in confirmed_member_ids %}
-                <span class="chip chip--success">Confirmed</span>
-              {% else %}
-                <span class="chip">Not yet</span>
-              {% endif %}
-            </td>
           {% endif %}
         </tr>
       {% empty %}
         <tr>
-          <td colspan="{% if session.is_proposed %}3{% else %}4{% endif %}" class="table__empty">No players in this box.</td>
+          <td colspan="{% if session.is_proposed %}2{% else %}4{% endif %}" class="table__empty">No players in this box.</td>
         </tr>
       {% endfor %}
     </tbody>

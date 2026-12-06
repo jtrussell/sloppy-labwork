@@ -25,3 +25,23 @@
 .box-feed__results .list__item {
   min-height: var(--tap-min);
 }
+
+.box-board__box {
+  transition: box-shadow var(--transition-quick);
+}
+
+.box-board__box--drop-target {
+  outline: 2px dashed var(--color-primary);
+  outline-offset: 2px;
+  box-shadow: var(--glow-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .box-board__box {
+    transition: none;
+  }
+}
+
+.list__body > .chip {
+  align-self: flex-start;
+}
