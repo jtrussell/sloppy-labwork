@@ -17,6 +17,7 @@ from . import ladder_honors
 from . import ladder_notifications
 from .discord_webhooks import validate_discord_webhook_url
 import calendar
+import random
 from .box_league_placement import (
     MINIMUM_PLAYERS_PER_BOX, CompletedBox, box_movement, linear_tier_box_counts,
     next_session_members_by_level, occupied_levels_of, place_into_boxes, place_into_shape,
@@ -2551,6 +2552,14 @@ class Ladder(models.Model):
             self._close_open_challenges_involving(member)
             entries.remove(entry)
             entry.delete()
+
+    def shuffle(self):
+        with self._ordered_entries_for_update() as entries:
+            self.void_open_challenges()
+            self.clear_next_available_queue()
+            for entry in entries:
+                entry.next_available_requested_on = None
+            random.shuffle(entries)
 
     def ascend_as_madlad(self, member):
         with self._ordered_entries_for_update() as entries:

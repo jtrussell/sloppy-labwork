@@ -52,7 +52,18 @@
   {% else %}
     <div class="section-heading">
       <h2>Roster</h2>
-      <button class="btn btn--staff btn--solid" type="button" data-dialog-open="add-player-dialog">Add Player</button>
+      <div class="btn-row">
+        {% if standings|length > 1 %}
+          <button
+            class="btn btn--staff"
+            type="button"
+            hx-post="{% url 'pmc-pg-ladder-shuffle' playgroup.slug ladder.pk %}"
+            hx-confirm="Shuffle {{ ladder.name }}? Every player gets a random position, all open challenges are cancelled and the Next Available line is cleared. This can't be undone."
+            data-preserve-scroll
+          >Shuffle Ladder</button>
+        {% endif %}
+        <button class="btn btn--staff btn--solid" type="button" data-dialog-open="add-player-dialog">Add Player</button>
+      </div>
     </div>
     <div class="card">
       <table class="table">

@@ -32,6 +32,8 @@ urlpatterns = [
     path('pg/<slug:slug>/ladders/<int:ladder_id>/', views.playgroup_ladder_detail, name='pmc-pg-ladder-detail'),
     path('pg/<slug:slug>/ladders/<int:ladder_id>/edit/', views.edit_playgroup_ladder, name='pmc-pg-ladder-edit'),
     path('pg/<slug:slug>/ladders/<int:ladder_id>/manage/', views.manage_playgroup_ladder, name='pmc-pg-ladder-manage'),
+    path('pg/<slug:slug>/ladders/<int:ladder_id>/shuffle/',
+         views.shuffle_playgroup_ladder, name='pmc-pg-ladder-shuffle'),
     path('pg/<slug:slug>/ladders/<int:ladder_id>/results/',
          views.playgroup_ladder_results, name='pmc-pg-ladder-results'),
     path('pg/<slug:slug>/ladders/<int:ladder_id>/madlad/',

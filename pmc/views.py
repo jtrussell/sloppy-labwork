@@ -625,6 +625,20 @@ def manage_playgroup_ladder(request, slug, ladder_id):
 @login_required
 @requires_pg_feature(Feature.Keys.LADDERS)
 @require_POST
+@is_pg_staff
+def shuffle_playgroup_ladder(request, slug, ladder_id):
+    ladder = get_ladder_or_404(slug, ladder_id)
+    return run_competition_action(
+        request,
+        ladder.shuffle,
+        _('Ladder shuffled. Open challenges were cancelled and the Next Available line was cleared.'),
+        ladder_manage_url(ladder),
+    )
+
+
+@login_required
+@requires_pg_feature(Feature.Keys.LADDERS)
+@require_POST
 @is_pg_member
 def join_playgroup_ladder(request, slug, ladder_id):
     ladder = get_ladder_or_404(slug, ladder_id)

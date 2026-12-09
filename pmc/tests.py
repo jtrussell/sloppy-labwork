@@ -2292,6 +2292,54 @@ class LadderNextAvailableTests(LadderTestBase):
         self.assertEqual(self.queued_usernames(), [])
 
 
+class LadderShuffleTests(LadderTestBase):
+    def shuffle_into_reverse_order(self):
+        with mock.patch('pmc.models.random.shuffle', side_effect=lambda entries: entries.reverse()):
+            self.ladder.shuffle()
+
+    def shuffle_keeping_the_same_order(self):
+        with mock.patch('pmc.models.random.shuffle'):
+            self.ladder.shuffle()
+
+    def test_shuffle_reorders_every_player(self):
+        self.shuffle_into_reverse_order()
+        self.assertEqual(self.ranked_usernames(), self.usernames_for(6, 5, 4, 3, 2, 1))
+        self.assert_positions_contiguous()
+
+    def test_shuffle_voids_open_challenges(self):
+        first_challenge = self.ladder.issue_challenge(self.player(2), self.player(1))
+        second_challenge = self.ladder.issue_challenge(self.player(5), self.player(3))
+        self.shuffle_into_reverse_order()
+        self.assertFalse(self.ladder.get_open_challenges().exists())
+        for challenge in (first_challenge, second_challenge):
+            challenge.refresh_from_db()
+            self.assertEqual(challenge.status, LadderChallenge.ChallengeStatuses.VOIDED)
+
+    def test_players_with_voided_challenges_can_challenge_each_other_again(self):
+        self.ladder.issue_challenge(self.player(5), self.player(3))
+        self.shuffle_into_reverse_order()
+        self.assertIsNone(self.ladder.get_challenge_ineligibility_reason(self.player(3), self.player(5)))
+
+    def test_shuffle_clears_the_next_available_queue_without_issuing_challenges(self):
+        self.enable_next_available()
+        self.ladder.issue_challenge(self.player(2), self.player(1))
+        self.ladder.issue_challenge(self.player(4), self.player(3))
+        cooled_down_challenge = self.ladder.issue_challenge(self.player(6), self.player(5))
+        self.ladder.withdraw_challenge(cooled_down_challenge, self.player(6).user)
+        self.ladder.join_next_available_queue(self.player(6))
+        self.shuffle_keeping_the_same_order()
+        self.assertEqual(self.ladder.get_next_available_queue(), [])
+        self.assertFalse(self.ladder.get_open_challenges().exists())
+
+    def test_overdue_challenges_are_forfeited_before_the_shuffle(self):
+        challenge = self.ladder.issue_challenge(self.player(5), self.player(3))
+        self.make_overdue(challenge)
+        self.shuffle_into_reverse_order()
+        challenge.refresh_from_db()
+        self.assertEqual(challenge.status, LadderChallenge.ChallengeStatuses.FORFEITED)
+        self.assertEqual(self.ranked_usernames(), self.usernames_for(6, 4, 3, 5, 2, 1))
+
+
 @override_settings(STORAGES={
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
     'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
@@ -3146,6 +3194,38 @@ class LadderViewTests(LadderTestBase):
         response = self.client.get(self.ladder_url('pmc-pg-ladder-manage') + '?tab=challenges')
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Void</button>')
+
+    def test_organizer_shuffles_the_ladder(self):
+        self.ladder.issue_challenge(self.player(4), self.player(3))
+        self.client.force_login(self.organizer.user)
+        with mock.patch('pmc.models.random.shuffle', side_effect=lambda entries: entries.reverse()):
+            response = self.client.post(self.ladder_url('pmc-pg-ladder-shuffle'))
+        self.assertRedirects(response, self.ladder_url('pmc-pg-ladder-manage'))
+        self.assertIn(
+            'Ladder shuffled. Open challenges were cancelled and the Next Available line was cleared.',
+            self.message_texts(response))
+        self.assertEqual(self.ranked_usernames(), self.usernames_for(6, 5, 4, 3, 2, 1))
+        self.assertFalse(self.ladder.get_open_challenges().exists())
+
+    def test_players_cannot_shuffle_the_ladder(self):
+        self.client.force_login(self.player(1).user)
+        response = self.client.post(self.ladder_url('pmc-pg-ladder-shuffle'))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.ranked_usernames(), self.usernames_for(1, 2, 3, 4, 5, 6))
+
+    def test_shuffle_requires_post(self):
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.ladder_url('pmc-pg-ladder-shuffle'))
+        self.assertEqual(response.status_code, 405)
+
+    def test_manage_roster_offers_shuffle_only_with_two_or_more_players(self):
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.ladder_url('pmc-pg-ladder-manage'))
+        self.assertContains(response, 'Shuffle Ladder</button>')
+        for player in self.players[1:]:
+            self.ladder.remove_member(player)
+        response = self.client.get(self.ladder_url('pmc-pg-ladder-manage'))
+        self.assertNotContains(response, 'Shuffle Ladder</button>')
 
     def test_actions_require_post(self):
         self.client.force_login(self.player(1).user)
