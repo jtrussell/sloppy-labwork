@@ -147,6 +147,48 @@ class LadderChallengeEmailTests(LadderTestBase):
                     challenge = self.ladder.issue_challenge(self.player(5), self.player(3))
         self.assertTrue(challenge.is_pending())
 
+    def match_player_six_with_player_three_from_next_available_queue(self):
+        self.player(6).user.email = 'player6@example.com'
+        self.player(6).user.save()
+        self.enable_next_available()
+        self.ladder.issue_challenge(self.player(2), self.player(1))
+        blocking_challenge = self.ladder.issue_challenge(self.player(4), self.player(3))
+        cooled_down_challenge = self.ladder.issue_challenge(self.player(6), self.player(5))
+        self.ladder.withdraw_challenge(cooled_down_challenge, self.player(6).user)
+        self.ladder.join_next_available_queue(self.player(6))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.ladder.withdraw_challenge(blocking_challenge, self.player(4).user)
+
+    def test_opted_in_challenger_from_next_available_queue_is_emailed(self):
+        self.opt_in(self.player(6))
+        self.match_player_six_with_player_three_from_next_available_queue()
+        self.assertEqual(len(mail.outbox), 1)
+        email = mail.outbox[0]
+        self.assertEqual(email.to, ['player6@example.com'])
+        self.assertEqual(email.subject, 'Your Next Available challenge on Main Ladder is against player3')
+        self.assertIn('matched against player3 (#3)', email.body)
+        self.assertIn('matched against player3 (#3)', email.alternatives[0][0])
+        self.assertIn('https://keychain.example.com/pg/ladder-group/ladders/', email.alternatives[0][0])
+
+    def test_both_opted_in_players_are_emailed_for_next_available_challenges(self):
+        self.opt_in(self.player(6))
+        self.opt_in(self.player(3))
+        self.match_player_six_with_player_three_from_next_available_queue()
+        self.assertEqual(
+            sorted(email.to[0] for email in mail.outbox), ['player3@example.com', 'player6@example.com'])
+
+    def test_challenger_from_next_available_queue_who_did_not_opt_in_gets_no_email(self):
+        self.match_player_six_with_player_three_from_next_available_queue()
+        self.assertEqual(mail.outbox, [])
+
+    def test_challenger_who_issued_the_challenge_gets_no_email(self):
+        self.player(5).user.email = 'player5@example.com'
+        self.player(5).user.save()
+        self.opt_in(self.player(5))
+        with self.captureOnCommitCallbacks(execute=True):
+            self.ladder.issue_challenge(self.player(5), self.player(3))
+        self.assertEqual(mail.outbox, [])
+
     def test_switch_saves_without_reloading(self):
         self.client.force_login(self.player(3).user)
         response = self.client.post(

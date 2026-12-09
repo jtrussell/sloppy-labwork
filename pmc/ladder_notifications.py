@@ -49,6 +49,8 @@ def discord_id_for(member):
 def notify_challenge_issued(challenge_id, challenger_rank, defender_rank, is_from_next_available_queue=False):
     challenge = load_challenge(challenge_id)
     email_challenged_player(challenge, challenger_rank, defender_rank)
+    if is_from_next_available_queue:
+        email_queued_challenger(challenge, challenger_rank, defender_rank)
     discord_webhooks.post_message_in_background(
         challenge.ladder.discord_webhook_url,
         challenge_issued_message(challenge, challenger_rank, defender_rank, is_from_next_available_queue),
@@ -92,27 +94,64 @@ def load_challenge(challenge_id):
 
 
 def email_challenged_player(challenge, challenger_rank, defender_rank):
+    send_challenge_email(
+        challenge,
+        challenger_rank,
+        defender_rank,
+        recipient=challenge.defender,
+        subject=_('%(challenger)s challenged you on %(ladder)s') % {
+            'challenger': challenge.challenger, 'ladder': challenge.ladder.name},
+        message=_('%(challenger)s (#%(challenger_rank)s) challenged you (#%(defender_rank)s) on %(ladder)s. Record the result by %(respond_by)s.') % {
+            'challenger': challenge.challenger,
+            'challenger_rank': challenger_rank,
+            'defender_rank': defender_rank,
+            'ladder': challenge.ladder.name,
+            'respond_by': respond_by_date(challenge),
+        },
+        html_template_name='pmc/email-ladder-challenge.html',
+    )
+
+
+def email_queued_challenger(challenge, challenger_rank, defender_rank):
+    send_challenge_email(
+        challenge,
+        challenger_rank,
+        defender_rank,
+        recipient=challenge.challenger,
+        subject=_('Your Next Available challenge on %(ladder)s is against %(defender)s') % {
+            'ladder': challenge.ladder.name, 'defender': challenge.defender},
+        message=_('You (#%(challenger_rank)s) were in line for the next available challenge on %(ladder)s and have been matched against %(defender)s (#%(defender_rank)s). Record the result by %(respond_by)s.') % {
+            'challenger_rank': challenger_rank,
+            'ladder': challenge.ladder.name,
+            'defender': challenge.defender,
+            'defender_rank': defender_rank,
+            'respond_by': respond_by_date(challenge),
+        },
+        html_template_name='pmc/email-ladder-next-available.html',
+    )
+
+
+def respond_by_date(challenge):
+    return timezone.localtime(challenge.respond_by).strftime('%b %d')
+
+
+def wants_challenge_emails(ladder, member):
     from .models import LadderEntry
-    defender = challenge.defender
-    wants_email = LadderEntry.objects.filter(
-        ladder=challenge.ladder, member=defender, email_on_challenge=True).exists()
-    if not wants_email or not defender.user.email:
+    return bool(member.user.email) and LadderEntry.objects.filter(
+        ladder=ladder, member=member, email_on_challenge=True).exists()
+
+
+def send_challenge_email(challenge, challenger_rank, defender_rank, recipient, subject, message, html_template_name):
+    if not wants_challenge_emails(challenge.ladder, recipient):
         return
     try:
         send_mail(
-            subject=_('%(challenger)s challenged you on %(ladder)s') % {
-                'challenger': challenge.challenger, 'ladder': challenge.ladder.name},
-            message=_('%(challenger)s (#%(challenger_rank)s) challenged you (#%(defender_rank)s) on %(ladder)s. Record the result by %(respond_by)s.') % {
-                'challenger': challenge.challenger,
-                'challenger_rank': challenger_rank,
-                'defender_rank': defender_rank,
-                'ladder': challenge.ladder.name,
-                'respond_by': timezone.localtime(challenge.respond_by).strftime('%b %d'),
-            },
+            subject=subject,
+            message=message,
             from_email=settings.DEFAULT_FROM_EMAIL,
-            recipient_list=[defender.user.email],
+            recipient_list=[recipient.user.email],
             fail_silently=True,
-            html_message=loader.render_to_string('pmc/email-ladder-challenge.html', {
+            html_message=loader.render_to_string(html_template_name, {
                 'challenge': challenge,
                 'challenger_rank': challenger_rank,
                 'defender_rank': defender_rank,

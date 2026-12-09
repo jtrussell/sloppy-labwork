@@ -581,7 +581,7 @@ def update_ladder_challenge_emails(request, slug, ladder_id):
     entry.email_on_challenge = request.POST.get('email_on_challenge') == 'on'
     entry.save(update_fields=['email_on_challenge'])
     if entry.email_on_challenge:
-        messages.success(request, _('We will email you when someone challenges you on this ladder.'))
+        messages.success(request, _('We will email you when you get a new challenge on this ladder.'))
     else:
         messages.success(request, _('Challenge emails turned off for this ladder.'))
     if request.htmx:
