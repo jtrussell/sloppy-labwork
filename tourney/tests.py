@@ -6993,3 +6993,116 @@ class SessionReportTestCase(LineupTournamentTestCase):
         self.assertContains(rejected_response, RESULT_FORM_INLINE_ERROR_MESSAGE)
         self.assertFalse(has_result_after_rejection)
         self.assertEqual(GhostformAnswer.objects.get(question=notes_question).value, 'Close game')
+
+
+class SwissLossLimitTestCase(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('loss_limit_owner', 'owner@test.com', 'password')
+        self.tournament = Tournament.objects.create(name='Loss Limit Open', owner=self.owner)
+        self.stage = Stage.objects.create(
+            tournament=self.tournament, name='Main Stage', order=1, pairing_strategy='swiss',
+            drop_after_losses=1)
+        self.stage.set_ranking_criteria([{'key': 'wins', 'enabled': True}, {'key': 'seed', 'enabled': True}])
+        self.stage_players = [self._add_stage_player(seed) for seed in range(1, 5)]
+        self.client.force_login(self.owner)
+
+    def _add_stage_player(self, seed):
+        user = User.objects.create_user(f'loss_limit_player_{seed}', f'player{seed}@test.com', 'password')
+        player = Player.objects.create(user=user, tournament=self.tournament)
+        return StagePlayer.objects.create(player=player, stage=self.stage, seed=seed)
+
+    def _play_round(self, outcomes):
+        round_obj = Round.objects.create(
+            stage=self.stage, order=self.stage.rounds.count() + 1)
+        for player_one, player_two, winner in outcomes:
+            match = Match.objects.create(round=round_obj, player_one=player_one, player_two=player_two)
+            MatchResult.objects.create(match=match, winner=winner)
+        return round_obj
+
+    def _play_first_round_with_seeds_one_and_three_winning(self):
+        first, second, third, fourth = self.stage_players
+        return self._play_round([(first, second, first), (third, fourth, third)])
+
+    def _create_round(self):
+        return self.client.post(
+            reverse('tourney:tourney-create-round', kwargs={'tournament_code': self.tournament.code}))
+
+    def _dropped_seeds(self):
+        return sorted(
+            stage_player.seed for stage_player in self.stage.stage_players.select_related('player')
+            if stage_player.player.status == Player.PlayerStatus.DROPPED)
+
+    def _paired_seeds_in_current_round(self):
+        current_round = self.stage.get_current_round()
+        return sorted(
+            stage_player.seed
+            for match in current_round.matches.select_related('player_one', 'player_two')
+            for stage_player in (match.player_one, match.player_two) if stage_player is not None)
+
+    def test_players_at_the_loss_limit_are_dropped_and_not_paired(self):
+        self._play_first_round_with_seeds_one_and_three_winning()
+        response = self._create_round()
+        self.assertEqual(self._dropped_seeds(), [2, 4])
+        self.assertEqual(self.stage.rounds.count(), 2)
+        self.assertEqual(self._paired_seeds_in_current_round(), [1, 3])
+        success_message = str(list(get_messages(response.wsgi_request))[-1])
+        self.assertIn('Dropped with 1 loss or more: loss_limit_player_2, loss_limit_player_4.', success_message)
+
+    def test_each_automatic_drop_is_logged(self):
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self._create_round()
+        drop_logs = TournamentActionLog.objects.filter(
+            tournament=self.tournament, action_type=TournamentActionLog.ActionType.DROP_PLAYER)
+        self.assertEqual(drop_logs.count(), 2)
+        self.assertTrue(all('automatically' in log.description for log in drop_logs))
+
+    def test_players_under_the_loss_limit_stay_in(self):
+        Stage.objects.filter(pk=self.stage.pk).update(drop_after_losses=2)
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self._create_round()
+        self.assertEqual(self._dropped_seeds(), [])
+        self.assertEqual(self._paired_seeds_in_current_round(), [1, 2, 3, 4])
+
+    def test_nobody_is_dropped_without_a_loss_limit(self):
+        Stage.objects.filter(pk=self.stage.pk).update(drop_after_losses=None)
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self._create_round()
+        self.assertEqual(self._dropped_seeds(), [])
+
+    def test_ties_and_byes_do_not_count_as_losses(self):
+        first, second, third, fourth = self.stage_players
+        self._play_round([(first, second, None), (third, None, third)])
+        fourth.player.status = Player.PlayerStatus.DROPPED
+        fourth.player.save()
+        self._create_round()
+        self.assertEqual(self._dropped_seeds(), [4])
+        self.assertEqual(self._paired_seeds_in_current_round(), [1, 2, 3])
+
+    def test_round_is_refused_when_fewer_than_two_players_would_remain(self):
+        first, second, third, fourth = self.stage_players
+        self._play_round([(first, second, first), (third, fourth, third)])
+        self._play_round([(first, third, first), (second, fourth, second)])
+        response = self._create_round()
+        self.assertEqual(self._dropped_seeds(), [])
+        self.assertEqual(self.stage.rounds.count(), 2)
+        self.assertIn('nobody was dropped', str(list(get_messages(response.wsgi_request))[-1]))
+
+    def test_loss_limit_only_applies_to_swiss_stages(self):
+        Stage.objects.filter(pk=self.stage.pk).update(pairing_strategy='single_elimination')
+        self.stage.refresh_from_db()
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self.assertEqual(self.stage.find_active_stage_players_at_loss_limit(), [])
+
+    def test_form_keeps_the_loss_limit_for_swiss_only(self):
+        form_data = {
+            'name': 'Limit Cup', 'main_score_reporting': Stage.SCORE_REPORTING_DISABLED,
+            'main_allow_ties': False, 'main_drop_after_losses': 2,
+            'playoff_score_reporting': Stage.SCORE_REPORTING_DISABLED,
+        }
+        swiss_form = TournamentForm({**form_data, 'main_pairing_strategy': 'swiss'}, user=self.owner)
+        elimination_form = TournamentForm(
+            {**form_data, 'main_pairing_strategy': 'single_elimination'}, user=self.owner)
+        self.assertTrue(swiss_form.is_valid(), swiss_form.errors)
+        self.assertTrue(elimination_form.is_valid(), elimination_form.errors)
+        self.assertEqual(swiss_form.cleaned_data['main_drop_after_losses'], 2)
+        self.assertIsNone(elimination_form.cleaned_data['main_drop_after_losses'])

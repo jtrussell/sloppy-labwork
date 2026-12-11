@@ -361,6 +361,9 @@ def my_tournaments(request):
     return render(request, 'tourney/my-tournaments.html', context)
 
 
+MINIMUM_PLAYERS_FOR_A_ROUND = 2
+
+
 @login_required
 def create_tournament(request):
     if request.method == 'POST':
@@ -376,7 +379,8 @@ def create_tournament(request):
                     main_max_players=form.cleaned_data['main_max_players'],
                     main_allow_ties=form.cleaned_data['main_allow_ties'],
                     main_score_reporting=form.cleaned_data['main_score_reporting'],
-                    main_round_length=form.cleaned_data['main_round_length']
+                    main_round_length=form.cleaned_data['main_round_length'],
+                    main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                 )
 
                 ranking_criteria = form.get_ranking_criteria_from_post(
@@ -436,6 +440,7 @@ def edit_tournament(request, tournament_code):
                     main_stage.are_ties_allowed = form.cleaned_data['main_allow_ties']
                     main_stage.report_full_scores = form.cleaned_data['main_score_reporting']
                     main_stage.round_length_in_minutes = form.cleaned_data['main_round_length']
+                    main_stage.drop_after_losses = form.cleaned_data['main_drop_after_losses']
 
                     ranking_criteria = form.get_ranking_criteria_from_post(
                         request.POST)
@@ -448,7 +453,8 @@ def edit_tournament(request, tournament_code):
                         main_pairing_strategy=form.cleaned_data['main_pairing_strategy'],
                         main_max_players=form.cleaned_data['main_max_players'],
                         main_allow_ties=form.cleaned_data['main_allow_ties'],
-                        main_score_reporting=form.cleaned_data['main_score_reporting']
+                        main_score_reporting=form.cleaned_data['main_score_reporting'],
+                        main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                     )
 
                     ranking_criteria = form.get_ranking_criteria_from_post(
@@ -1487,6 +1493,15 @@ def create_round(request, tournament_code):
     pairing_strategy = get_pairing_strategy(current_stage.pairing_strategy)
 
     with transaction.atomic():
+        stage_players_at_loss_limit = current_stage.find_active_stage_players_at_loss_limit()
+        remaining_player_count = (
+            current_stage.get_active_stage_players().count() - len(stage_players_at_loss_limit))
+        if stage_players_at_loss_limit and remaining_player_count < MINIMUM_PLAYERS_FOR_A_ROUND:
+            messages.error(request, describe_loss_limit_refusal(current_stage))
+            return redirect_to(request, get_matches_url(request, tournament))
+        dropped_players = drop_players_at_loss_limit(
+            current_stage, stage_players_at_loss_limit, request.user)
+
         next_order = (current_stage.rounds.aggregate(
             models.Max('order'))['order__max'] or 0) + 1
         new_round = Round.objects.create(
@@ -1509,9 +1524,44 @@ def create_round(request, tournament_code):
         )
 
     messages.success(
-        request, f'Round {next_order} created successfully in {current_stage.name}!')
+        request,
+        f'Round {next_order} created successfully in {current_stage.name}!'
+        + describe_loss_limit_drops(current_stage, dropped_players))
 
     return redirect_to(request, get_matches_url(request, tournament))
+
+
+def describe_loss_count(loss_count):
+    return f'{loss_count} loss{pluralize_es(loss_count)}'
+
+
+def describe_loss_limit_refusal(stage):
+    return (
+        f'Dropping players with {describe_loss_count(stage.drop_after_losses)} or more would leave '
+        'fewer than two players, so the round was not created and nobody was dropped.')
+
+
+def describe_loss_limit_drops(stage, dropped_players):
+    if not dropped_players:
+        return ''
+    dropped_names = ', '.join(player.get_display_name() for player in dropped_players)
+    return f' Dropped with {describe_loss_count(stage.drop_after_losses)} or more: {dropped_names}.'
+
+
+def drop_players_at_loss_limit(stage, stage_players_at_loss_limit, user):
+    dropped_players = [stage_player.player for stage_player in stage_players_at_loss_limit]
+    for player in dropped_players:
+        player.status = Player.PlayerStatus.DROPPED
+        player.save()
+        TournamentActionLog.objects.create(
+            tournament=stage.tournament,
+            user=user,
+            action_type=TournamentActionLog.ActionType.DROP_PLAYER,
+            description=(
+                f'Dropped player {player.get_display_name()} automatically with '
+                f'{describe_loss_count(stage.drop_after_losses)} or more in {stage.name}')
+        )
+    return dropped_players
 
 
 def render_missing_matches_dialog(request, tournament, current_stage, error_message=None):
@@ -2422,7 +2472,8 @@ def copy_tournament(request, tournament_code):
                     main_max_players=form.cleaned_data['main_max_players'],
                     main_allow_ties=form.cleaned_data['main_allow_ties'],
                     main_score_reporting=form.cleaned_data['main_score_reporting'],
-                    main_round_length=form.cleaned_data['main_round_length']
+                    main_round_length=form.cleaned_data['main_round_length'],
+                    main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                 )
 
                 source_main_stage = source_tournament.stages.filter(
@@ -2497,6 +2548,7 @@ def copy_tournament(request, tournament_code):
                 'main_allow_ties': source_main_stage.are_ties_allowed,
                 'main_score_reporting': source_main_stage.report_full_scores,
                 'main_round_length': source_main_stage.round_length_in_minutes,
+                'main_drop_after_losses': source_main_stage.drop_after_losses,
             })
 
         source_playoff_stage = source_tournament.stages.filter(order=2).first()
@@ -2706,7 +2758,8 @@ def create_tournament_from_event(request, event_id):
                     main_max_players=form.cleaned_data['main_max_players'],
                     main_allow_ties=form.cleaned_data['main_allow_ties'],
                     main_score_reporting=form.cleaned_data['main_score_reporting'],
-                    main_round_length=form.cleaned_data['main_round_length']
+                    main_round_length=form.cleaned_data['main_round_length'],
+                    main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                 )
 
                 ranking_criteria = form.get_ranking_criteria_from_post(

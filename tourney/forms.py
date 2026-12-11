@@ -4,7 +4,7 @@ from django.db.models import Q
 from ghostform.models import Form as GhostformForm
 from trade_secrets.models import SessionTemplate
 from .models import (
-    Tournament, Player, Stage, MatchResult, get_available_ranking_criteria,
+    Tournament, Player, Stage, MatchResult, get_available_ranking_criteria, LOSS_LIMIT_PAIRING_STRATEGY,
     MAXIMUM_PODS_PER_STAGE, MINIMUM_LINEUP_DECK_COUNT, MAXIMUM_LINEUP_DECK_COUNT
 )
 from pmc.models import Playgroup, EventFormat
@@ -55,6 +55,12 @@ class TournamentForm(forms.ModelForm):
         required=False,
         label='Round Length (minutes)',
         help_text='Default length for rounds in minutes (leave empty for no time limit)'
+    )
+    main_drop_after_losses = forms.IntegerField(
+        required=False,
+        min_value=1,
+        label='Drop Players After Losses',
+        help_text='Swiss only. Players with this many losses are dropped when the next round is created (leave empty to keep everyone in)'
     )
 
     enable_playoffs = forms.BooleanField(
@@ -125,6 +131,7 @@ class TournamentForm(forms.ModelForm):
                 self.fields['main_allow_ties'].initial = main_stage.are_ties_allowed
                 self.fields['main_score_reporting'].initial = main_stage.report_full_scores
                 self.fields['main_round_length'].initial = main_stage.round_length_in_minutes
+                self.fields['main_drop_after_losses'].initial = main_stage.drop_after_losses
 
             playoff_stage = instance.stages.filter(order=2).first()
             if playoff_stage:
@@ -233,6 +240,8 @@ class TournamentForm(forms.ModelForm):
             for error in self._get_pod_entry_errors(self.pod_entries):
                 self.add_error(None, error)
         self._clean_lineup_deck_count(cleaned_data)
+        if cleaned_data.get('main_pairing_strategy') != LOSS_LIMIT_PAIRING_STRATEGY:
+            cleaned_data['main_drop_after_losses'] = None
         return cleaned_data
 
     def _clean_lineup_deck_count(self, cleaned_data):

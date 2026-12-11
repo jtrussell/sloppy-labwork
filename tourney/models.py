@@ -56,6 +56,9 @@ def generate_tournament_code():
             return code
 
 
+LOSS_LIMIT_PAIRING_STRATEGY = 'swiss'
+
+
 class Tournament(models.Model):
     name = models.CharField(max_length=200)
     description = models.TextField(default=None, null=True, blank=True)
@@ -151,7 +154,8 @@ class Tournament(models.Model):
         return Round.objects.filter(stage__tournament=self).exists()
 
     def create_initial_stage(self, main_pairing_strategy='swiss', main_max_players=None,
-                             main_allow_ties=False, main_score_reporting=0, main_round_length=None):
+                             main_allow_ties=False, main_score_reporting=0, main_round_length=None,
+                             main_drop_after_losses=None):
         if not self.stages.exists():
             stage = Stage.objects.create(
                 tournament=self,
@@ -161,7 +165,8 @@ class Tournament(models.Model):
                 max_players=main_max_players,
                 are_ties_allowed=main_allow_ties,
                 report_full_scores=main_score_reporting,
-                round_length_in_minutes=main_round_length
+                round_length_in_minutes=main_round_length,
+                drop_after_losses=main_drop_after_losses
             )
 
             stage.set_ranking_criteria(get_default_main_stage_criteria())
@@ -890,6 +895,8 @@ class Stage(models.Model):
     created_on = models.DateTimeField(auto_now_add=True)
     round_length_in_minutes = models.PositiveIntegerField(
         default=None, null=True, blank=True)
+    drop_after_losses = models.PositiveSmallIntegerField(
+        default=None, null=True, blank=True, validators=[MinValueValidator(1)])
 
     class Meta:
         constraints = [
@@ -907,6 +914,25 @@ class Stage(models.Model):
 
     def get_current_round(self):
         return self.rounds.order_by('-order').first()
+
+    def drops_players_at_loss_limit(self):
+        return (self.drop_after_losses is not None
+                and self.pairing_strategy == LOSS_LIMIT_PAIRING_STRATEGY)
+
+    def get_active_stage_players(self):
+        return self.stage_players.filter(
+            player__status=Player.PlayerStatus.ACTIVE).select_related('player__user')
+
+    def find_active_stage_players_at_loss_limit(self):
+        if not self.drops_players_at_loss_limit():
+            return []
+        active_stage_players = list(self.get_active_stage_players())
+        standings_cache = StandingCalculator._build_standings_cache(
+            active_stage_players, self)
+        return [
+            stage_player for stage_player in active_stage_players
+            if standings_cache[stage_player.id]['losses'] >= self.drop_after_losses
+        ]
 
     def cycle_random_tiebreakers(self):
         for stage_player in self.stage_players.filter(
