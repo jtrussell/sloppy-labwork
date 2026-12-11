@@ -11,7 +11,8 @@ from .models import Venue
 from .models import EventFormat
 from .models import Ladder
 from .models import BoxLeague
-from django.db.models import Max
+from trade_secrets.models import SessionTemplate
+from django.db.models import Max, Q
 from django.utils.translation import gettext_lazy as _, ngettext
 
 
@@ -454,6 +455,12 @@ class MatchOutcomeForm(forms.Form):
             return {'outcome': cls.PLAYER_ONE_WON}
         return {'outcome': cls.PLAYER_TWO_WON}
 
+    @classmethod
+    def initial_for_winner(cls, match, winner):
+        if winner is None:
+            return None
+        return {'outcome': cls.PLAYER_ONE_WON if winner.pk == match.player_one_id else cls.PLAYER_TWO_WON}
+
     def get_winner(self):
         return {
             self.PLAYER_ONE_WON: self.match.player_one,
@@ -523,13 +530,43 @@ class BoxLeagueDepartureForm(forms.Form):
         return self.cleaned_data.get('leave_league', False)
 
 
+LINEUP_NEEDS_TEMPLATE_MESSAGE = _('Choose a Trade Secrets template to require decks.')
+
+
+class TradeSecretsTemplateChoiceField(forms.ModelChoiceField):
+    def label_from_instance(self, template):
+        return ngettext(
+            '%(name)s (%(count)s deck)', '%(name)s (%(count)s decks)', template.deck_count
+        ) % {'name': template.name, 'count': template.deck_count}
+
+
+def trade_secrets_templates_available_to(user, linked_template):
+    available_templates = Q(pk__in=SessionTemplate.usable_by(user).values('pk'))
+    if linked_template is not None:
+        available_templates |= Q(pk=linked_template.pk)
+    return SessionTemplate.objects.filter(available_templates).prefetch_related('steps')
+
+
+def add_error_when_lineup_lacks_template(form, cleaned_data):
+    lacks_template = (
+        cleaned_data.get('is_lineup_required')
+        and cleaned_data.get('trade_secrets_template') is None
+        and 'trade_secrets_template' not in form.errors)
+    if lacks_template:
+        form.add_error('trade_secrets_template', LINEUP_NEEDS_TEMPLATE_MESSAGE)
+
+
 class BoxLeagueForm(UniqueNameInPlaygroupForm):
     duplicate_name_message = _('This playgroup already has a box league with that name.')
 
     class Meta:
         model = BoxLeague
         fields = ('name', 'description', 'layout', 'target_box_size', 'promotion_count',
-                  'relegation_count', 'session_length_months')
+                  'relegation_count', 'session_length_months', 'trade_secrets_template',
+                  'is_lineup_required', 'are_lineups_visible_to_opponents')
+        field_classes = {
+            'trade_secrets_template': TradeSecretsTemplateChoiceField,
+        }
         widgets = {
             'description': forms.Textarea(attrs={'rows': 4}),
         }
@@ -538,7 +575,21 @@ class BoxLeagueForm(UniqueNameInPlaygroupForm):
             'promotion_count': _('Moving up'),
             'relegation_count': _('Moving down'),
             'session_length_months': _('Session length (months)'),
+            'trade_secrets_template': _('Trade Secrets template'),
+            'is_lineup_required': _('Require players to submit decks'),
+            'are_lineups_visible_to_opponents': _('Show submitted decks to opponents'),
         }
+
+    def __init__(self, *args, user, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['trade_secrets_template'].queryset = trade_secrets_templates_available_to(
+            user, self.instance.trade_secrets_template)
+        self.fields['trade_secrets_template'].empty_label = _('No template')
+
+    def clean(self):
+        cleaned_data = super().clean()
+        add_error_when_lineup_lacks_template(self, cleaned_data)
+        return cleaned_data
 
 
 class BoxLeagueTierNameForm(forms.Form):
@@ -623,6 +674,18 @@ class BoxSessionStartForm(forms.Form):
     ends_on = forms.DateField(
         widget=forms.DateInput(attrs={'type': 'date'}),
         help_text=_('Advertised to players; the session stays open until the next one starts.'))
+    trade_secrets_template = TradeSecretsTemplateChoiceField(
+        queryset=SessionTemplate.objects.none(), required=False, label=_('Trade Secrets template'),
+        help_text=_('Players get a link from each match to a Trade Secrets session that uses this template. It cannot be changed once the session starts.'))
+    is_lineup_required = forms.BooleanField(
+        required=False, label=_('Require players to submit decks'),
+        help_text=_('Players submit their decks before their first Trade Secrets match of this session.'))
+
+    def __init__(self, *args, user, league, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['trade_secrets_template'].queryset = trade_secrets_templates_available_to(
+            user, league.trade_secrets_template)
+        self.fields['trade_secrets_template'].empty_label = _('No template')
 
     def clean(self):
         cleaned_data = super().clean()
@@ -630,4 +693,5 @@ class BoxSessionStartForm(forms.Form):
         ends_on = cleaned_data.get('ends_on')
         if starts_on and ends_on and ends_on < starts_on:
             raise forms.ValidationError(_('The session must end on or after its start date.'))
+        add_error_when_lineup_lacks_template(self, cleaned_data)
         return cleaned_data

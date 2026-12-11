@@ -45,6 +45,7 @@
           <tr>
             <th>Player</th>
             <th>{% if current_session %}Session {{ current_session.number }}{% else %}Box{% endif %}</th>
+            {% if shows_lineup_column %}<th>Decks</th>{% endif %}
             <th class="table__actions"><span class="visually-hidden">Actions</span></th>
           </tr>
         </thead>
@@ -57,6 +58,16 @@
                 {% if roster_row.is_dropped %}<span class="chip chip--outline">Dropped</span>{% endif %}
                 {% if not roster_row.is_on_roster %}<span class="chip chip--outline">Leaving</span>{% endif %}
               </td>
+              {% if shows_lineup_column %}
+                <td>
+                  {% if roster_row.has_session_lineup is not None %}
+                    <span class="chip {% if roster_row.has_session_lineup %}chip--success{% else %}chip--outline{% endif %}">Session {{ current_session.number }}: {% if roster_row.has_session_lineup %}submitted{% else %}not yet{% endif %}</span>
+                  {% endif %}
+                  {% if roster_row.has_next_lineup is not None %}
+                    <span class="chip {% if roster_row.has_next_lineup %}chip--success{% else %}chip--outline{% endif %}">Next: {% if roster_row.has_next_lineup %}submitted{% else %}not yet{% endif %}</span>
+                  {% endif %}
+                </td>
+              {% endif %}
               <td class="table__actions">
                 {% if roster_row.can_drop or roster_row.is_on_roster %}
                   <details class="action-menu" data-menu>
@@ -87,7 +98,7 @@
             </tr>
           {% empty %}
             <tr>
-              <td colspan="3" class="table__empty">No players yet.</td>
+              <td colspan="{% if shows_lineup_column %}4{% else %}3{% endif %}" class="table__empty">No players yet.</td>
             </tr>
           {% endfor %}
         </tbody>

@@ -1,0 +1,79 @@
+{% extends "pmc/_base.html" %}
+
+{% block content %}
+  <a class="text-link" href="{% url 'pmc-pg-box-league-detail' playgroup.slug league.pk %}">{% include 'pmc/_icon.html' with name='chevron-left' class_name='icon--sm' %}{{ league.name }}</a>
+  <h1>Your Decks</h1>
+
+  {% for panel in panels %}
+    <section class="card stack">
+      <div class="section-heading">
+        <h2 class="card__title">{{ panel.title }}</h2>
+        {% if panel.is_locked %}
+          <span class="chip chip--outline">Locked</span>
+        {% elif panel.is_complete %}
+          <span class="chip chip--success">Submitted</span>
+        {% else %}
+          <span class="chip chip--warning">{{ panel.required_deck_count }} deck{{ panel.required_deck_count|pluralize }} needed</span>
+        {% endif %}
+      </div>
+      <p class="muted">
+        {% if panel.is_locked %}
+          These decks are locked for the rest of the session.
+        {% else %}
+          {{ panel.description }}
+        {% endif %}
+      </p>
+
+      {% if panel.decks %}
+        {% include 'pmc/_box-deck-list.html' with decks=panel.decks %}
+      {% endif %}
+
+      {% if panel.key == editing_panel.key %}
+        <form method="POST" class="stack">
+          {% csrf_token %}
+          <input type="hidden" name="panel" value="{{ panel.key }}">
+          {% if deck_source_errors %}
+            <ul class="field__errors" role="alert">
+              {% for error in deck_source_errors %}<li>{{ error }}</li>{% endfor %}
+            </ul>
+          {% endif %}
+          {% if lineups %}
+            <fieldset class="field">
+              <legend class="field__label">Where are your decks?</legend>
+              <div class="field__choices">
+                <label><input type="radio" name="source" value="links"{% if deck_source != 'lineup' %} checked{% endif %}> Paste links</label>
+                <label><input type="radio" name="source" value="lineup"{% if deck_source == 'lineup' %} checked{% endif %}> Use a saved lineup</label>
+              </div>
+            </fieldset>
+          {% else %}
+            <input type="hidden" name="source" value="links">
+          {% endif %}
+          <div class="field">
+            <label class="field__label" for="{{ links_form.deck_links.id_for_label }}">{{ links_form.deck_links.label }}</label>
+            {{ links_form.deck_links }}
+            <div class="field__help">Master Vault or Decks of KeyForge links, one per line. Exactly {{ required_count }}.</div>
+          </div>
+          {% if lineups %}
+            <div class="field">
+              <label class="field__label" for="box-lineup-select">Saved lineup</label>
+              <select name="lineup" id="box-lineup-select">
+                {% for lineup in lineups %}<option value="{{ lineup.pk }}"{% if lineup.pk == selected_lineup_id %} selected{% endif %}>{{ lineup.name }}</option>{% endfor %}
+              </select>
+              <div class="field__help">Uses the latest version of the lineup. It needs exactly {{ required_count }} deck{{ required_count|pluralize }}.</div>
+            </div>
+          {% endif %}
+          <div class="form__actions">
+            {% if panel.decks %}
+              <a class="btn btn--ghost" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Cancel</a>
+            {% endif %}
+            <button class="btn btn--solid" type="submit">{{ panel.submit_label }}</button>
+          </div>
+        </form>
+      {% elif panel.can_change %}
+        <div class="card__actions">
+          <a class="btn" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}?edit={{ panel.key }}">{% if panel.decks %}Change Decks{% else %}Submit Decks{% endif %}</a>
+        </div>
+      {% endif %}
+    </section>
+  {% endfor %}
+{% endblock %}

@@ -1,0 +1,16 @@
+<ul class="list">
+  {% for deck in decks %}
+    <li>
+      <div class="list__item">
+        <span class="list__body">
+          <span class="list__title">{{ deck.name|default:deck.id }}</span>
+          <span class="muted text-sm">
+            <a href="{{ deck.get_mv_url }}" target="_blank" rel="noopener">Master Vault</a>
+            ·
+            <a href="{{ deck.get_dok_url }}" target="_blank" rel="noopener">Decks of KeyForge</a>
+          </span>
+        </span>
+      </div>
+    </li>
+  {% endfor %}
+</ul>

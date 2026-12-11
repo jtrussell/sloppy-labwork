@@ -10,6 +10,9 @@
       {% if box_match.box.session.ends_on %}Result due {{ box_match.box.session.ends_on|date:"SHORT_DATE_FORMAT" }}.{% endif %}
       Standings update as soon as the result is saved.
     </p>
+    {% if trade_secrets_winner %}
+      <p class="muted">Filled in from the Trade Secrets session: {{ trade_secrets_winner }} is ahead.</p>
+    {% endif %}
     <form method="POST" class="stack">
       {% csrf_token %}
       {% include 'pmc/_form-fields.html' with form=form %}
@@ -19,6 +22,33 @@
       </div>
     </form>
   </div>
+
+  {% if can_use_trade_secrets %}
+    <div class="card stack">
+      <h2 class="card__title">Trade Secrets</h2>
+      {% if members_missing_lineup %}
+        <p>Waiting on decks from {% for member in members_missing_lineup %}{{ member }}{% if not forloop.last %} and {% endif %}{% endfor %}. The match can start on Trade Secrets once both players have submitted.</p>
+        {% if playgroup_member in members_missing_lineup %}
+          <div class="card__actions">
+            <a class="btn" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Submit Decks</a>
+          </div>
+        {% endif %}
+      {% else %}
+        <p>Play this match with {{ box_match.box.session.trade_secrets_template.name }}.</p>
+        <form method="POST" action="{% url 'pmc-pg-box-league-match-session' playgroup.slug league.pk box_match.pk %}" class="card__actions">
+          {% csrf_token %}
+          <button class="btn" type="submit">{% if box_match.trade_secrets_session_id %}Resume Trade Secrets{% else %}Start Trade Secrets{% endif %}</button>
+        </form>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% for match_lineup in match_lineups %}
+    <div class="card stack">
+      <h2 class="card__title">{{ match_lineup.member }}'s Decks</h2>
+      {% include 'pmc/_box-deck-list.html' with decks=match_lineup.decks %}
+    </div>
+  {% endfor %}
 
   {% if can_clear_result %}
     <div class="card card--staff staff-only">

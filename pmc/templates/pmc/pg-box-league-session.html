@@ -19,6 +19,7 @@
         <li>{{ session.starts_on|date:"SHORT_DATE_FORMAT" }} – {{ session.ends_on|date:"SHORT_DATE_FORMAT" }}</li>
       {% endif %}
       {% if session.is_completed %}<li>Completed</li>{% endif %}
+      {% if session.trade_secrets_template %}<li>{{ session.trade_secrets_template.name }}</li>{% endif %}
     {% endif %}
     <li>{{ league.target_box_size }} per box</li>
     <li>{{ league.session_length_months }}-month sessions</li>
@@ -42,6 +43,7 @@
           {% if session.is_proposed %}
             <strong>{{ placed_player_count }} player{{ placed_player_count|pluralize }} placed</strong>
             in {{ box_summaries|length }} box{{ box_summaries|length|pluralize:"es" }}.
+            {% if confirmed_lineup_count is not None %}<br><span class="text-sm">{{ confirmed_lineup_count }} of {{ placed_player_count }} have submitted decks for this session.</span>{% endif %}
             {% if is_stale_proposal %}<br><span class="text-sm">Results or players have changed since this plan. Rebalance to use the latest roster and standings.</span>{% endif %}
           {% else %}
             <strong>Organizer tools</strong>

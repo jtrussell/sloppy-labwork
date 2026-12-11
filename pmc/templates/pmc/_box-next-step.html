@@ -7,14 +7,20 @@
         {% if viewer_has_dropped %}
           <strong>You've dropped from session {{ active_session.number }} and left the league.</strong> Rejoin to play in the next session.
         {% else %}
-          <strong>Join {{ league.name }}.</strong> New players start in the bottom tier when the next session begins.
+          <strong>Join {{ league.name }}.</strong>
+          {% if session %}New players start in the bottom tier when the next session begins.{% else %}You'll be placed in a box when the first session starts.{% endif %}
         {% endif %}
+        {% if join_needs_lineup %}You'll submit your decks to join.{% endif %}
       </p>
       <div class="next-step__actions">
-        <form method="POST" action="{% url 'pmc-pg-box-league-join' playgroup.slug league.pk %}">
-          {% csrf_token %}
-          <button class="btn btn--solid" type="submit">Join League</button>
-        </form>
+        {% if join_needs_lineup %}
+          <a class="btn btn--solid" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Join League</a>
+        {% else %}
+          <form method="POST" action="{% url 'pmc-pg-box-league-join' playgroup.slug league.pk %}">
+            {% csrf_token %}
+            <button class="btn btn--solid" type="submit">Join League</button>
+          </form>
+        {% endif %}
       </div>
     {% else %}
       <p>
@@ -56,22 +62,47 @@
           Session {{ proposal.number }} is being planned.
           <a class="text-link" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk proposal.number %}">See the proposed boxes</a>
         {% endif %}
+        {% if viewer_needs_session_lineup %}
+          <br>
+          Submit your decks for session {{ active_session.number }} before your first Trade Secrets match.
+        {% elif viewer_needs_next_lineup %}
+          <br>
+          Submit your decks to confirm your spot in the next session.
+        {% endif %}
       </p>
       <div class="next-step__actions">
-        {% if session.is_active and viewer_next_match %}
-          <a class="btn btn--solid" href="{% url 'pmc-pg-box-league-match-result' playgroup.slug league.pk viewer_next_match.pk %}">Record a Result</a>
+        {% if viewer_needs_session_lineup or viewer_needs_next_lineup %}
+          <a class="btn{% if viewer_needs_session_lineup or not viewer_next_match %} btn--solid{% endif %}" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Submit Decks</a>
         {% endif %}
-        {% if not is_on_roster %}
-          <form method="POST" action="{% url 'pmc-pg-box-league-join' playgroup.slug league.pk %}">
+        {% if viewer_next_match_uses_trade_secrets and not viewer_needs_session_lineup %}
+          <form method="POST" action="{% url 'pmc-pg-box-league-match-session' playgroup.slug league.pk viewer_next_match.pk %}">
             {% csrf_token %}
-            <button class="btn" type="submit">Stay in the League</button>
+            <button class="btn" type="submit">{% if viewer_next_match.trade_secrets_session_id %}Resume Trade Secrets{% else %}Start Trade Secrets{% endif %}</button>
           </form>
         {% endif %}
-        {% if departure_form %}
+        {% if session.is_active and viewer_next_match %}
+          <a class="btn{% if not viewer_needs_session_lineup %} btn--solid{% endif %}" href="{% url 'pmc-pg-box-league-match-result' playgroup.slug league.pk viewer_next_match.pk %}">Record a Result</a>
+        {% endif %}
+        {% if not is_on_roster %}
+          {% if join_needs_lineup %}
+            <a class="btn" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Stay in the League</a>
+          {% else %}
+            <form method="POST" action="{% url 'pmc-pg-box-league-join' playgroup.slug league.pk %}">
+              {% csrf_token %}
+              <button class="btn" type="submit">Stay in the League</button>
+            </form>
+          {% endif %}
+        {% endif %}
+        {% if departure_form or shows_decks_link %}
           <details class="action-menu" data-menu>
             <summary class="action-menu__trigger" aria-label="More league actions">{% include 'pmc/_icon.html' with name='more' %}</summary>
             <div class="action-menu__list">
-              <button type="button" class="action-menu__item action-menu__item--danger" data-dialog-open="departure-dialog">Leave or drop out&hellip;</button>
+              {% if shows_decks_link %}
+                <a class="action-menu__item" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Your decks</a>
+              {% endif %}
+              {% if departure_form %}
+                <button type="button" class="action-menu__item action-menu__item--danger" data-dialog-open="departure-dialog">Leave or drop out&hellip;</button>
+              {% endif %}
             </div>
           </details>
         {% endif %}

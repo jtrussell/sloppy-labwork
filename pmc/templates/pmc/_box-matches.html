@@ -9,7 +9,7 @@
       {% elif session.is_active and not match.has_result and playgroup_member.pk in match.player_ids %}
         <a class="list__item" href="{% url 'pmc-pg-box-league-match-result' playgroup.slug league.pk box_match.pk %}">
           {% include 'pmc/_box-match-summary.html' %}
-          <span class="list__hint">Record result</span>
+          <span class="list__hint">{% if session.trade_secrets_template_id %}Play or record{% else %}Record result{% endif %}</span>
         </a>
       {% else %}
         <div class="list__item">

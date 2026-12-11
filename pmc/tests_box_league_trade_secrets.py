@@ -1,0 +1,400 @@
+import uuid
+from datetime import date
+from unittest import mock
+
+from django.contrib.messages import get_messages
+from django.core.exceptions import PermissionDenied
+from django.test import override_settings
+from django.urls import reverse
+
+from decks.models import Deck
+from trade_secrets.engine import Seat
+from trade_secrets.models import SessionTemplate
+
+from .models import BoxLeagueRuleViolation, BoxLineup, BoxLineupMissing
+from .tests_box_leagues import SIMPLE_STORAGES, BoxLeagueTestBase
+
+
+TRIAD_DECK_COUNT = 3
+
+
+class BoxLeagueTradeSecretsTestBase(BoxLeagueTestBase):
+    def setUp(self):
+        super().setUp()
+        self.triad = SessionTemplate.objects.get(system_key='triad')
+
+    def require_lineups(self):
+        self.league.trade_secrets_template = self.triad
+        self.league.is_lineup_required = True
+        self.league.save()
+
+    def make_lineup(self, prefix):
+        return BoxLineup(
+            deck_ids=tuple(
+                Deck.objects.create(id=uuid.uuid4(), name=f'{prefix} Deck {number}').id
+                for number in range(1, TRIAD_DECK_COUNT + 1)),
+            source_version=None,
+        )
+
+    def start_session_with(self, trade_secrets_template=None, is_lineup_required=False):
+        self.league.plan_next_session()
+        return self.league.start_session(
+            date(2026, 10, 1), date(2026, 11, 1), trade_secrets_template, is_lineup_required)
+
+    def first_match_of(self, session, member):
+        return next(
+            box_match
+            for summary in session.get_box_summaries()
+            for box_match in summary.box_matches
+            if box_match.match.involves(member)
+        )
+
+    def assignment_of(self, session, member):
+        return session.assignments.get(member=member)
+
+    def session_deck_ids(self, session, member):
+        return tuple(self.assignment_of(session, member).lineup_decks.values_list('deck_id', flat=True))
+
+    def next_deck_ids(self, member):
+        return tuple(self.league.get_roster_entry(member).next_lineup_decks.values_list('deck_id', flat=True))
+
+
+class BoxLeagueSessionTemplateTests(BoxLeagueTradeSecretsTestBase):
+    def test_session_keeps_the_template_it_started_with(self):
+        session = self.start_session_with(self.triad)
+        self.league.trade_secrets_template = None
+        self.league.save()
+        session.refresh_from_db()
+        self.assertEqual(session.trade_secrets_template, self.triad)
+
+    def test_session_can_start_without_the_league_template(self):
+        self.league.trade_secrets_template = self.triad
+        self.league.save()
+        session = self.start_session_with(None)
+        self.assertIsNone(session.trade_secrets_template)
+
+    def test_requiring_decks_needs_a_template(self):
+        self.league.plan_next_session()
+        with self.assertRaises(BoxLeagueRuleViolation):
+            self.league.start_session(date(2026, 10, 1), date(2026, 11, 1), None, True)
+
+    def test_players_open_one_shared_trade_secrets_session(self):
+        session = self.start_session_with(self.triad)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        opened_by_player_one = self.league.open_match_session(box_match, match.player_one.user)
+        opened_by_player_two = self.league.open_match_session(box_match, match.player_two.user)
+        self.assertEqual(opened_by_player_one, opened_by_player_two)
+        self.assertEqual(opened_by_player_one.template, self.triad)
+        self.assertEqual(opened_by_player_one.host, match.player_one.user)
+        self.assertEqual(opened_by_player_one.guest, match.player_two.user)
+
+    def test_players_outside_the_match_cannot_open_its_session(self):
+        session = self.start_session_with(self.triad)
+        box_match = self.first_match_of(session, self.player(1))
+        outsider = next(player for player in self.players if not box_match.match.involves(player))
+        with self.assertRaises(PermissionDenied):
+            self.league.open_match_session(box_match, outsider.user)
+
+    def test_session_without_a_template_has_no_trade_secrets_matches(self):
+        session = self.start_session_with(None)
+        box_match = self.first_match_of(session, self.player(1))
+        with self.assertRaises(BoxLeagueRuleViolation):
+            self.league.open_match_session(box_match, self.player(1).user)
+
+    def test_winner_comes_from_the_trade_secrets_games(self):
+        session = self.start_session_with(self.triad)
+        box_match = self.first_match_of(session, self.player(1))
+        self.league.open_match_session(box_match, box_match.match.player_one.user)
+        box_match.refresh_from_db()
+        with mock.patch(
+                'pmc.models.trade_secrets_engine.games_won', return_value={Seat.HOST: 1, Seat.GUEST: 2}):
+            self.assertEqual(box_match.get_trade_secrets_winner(), box_match.match.player_two)
+        self.assertIsNone(box_match.get_trade_secrets_winner())
+
+
+class BoxLeagueLineupTests(BoxLeagueTradeSecretsTestBase):
+    def setUp(self):
+        super().setUp()
+        self.require_lineups()
+
+    def test_next_lineup_becomes_the_session_lineup_and_starts_empty_again(self):
+        lineup = self.make_lineup('One')
+        self.league.submit_next_lineup(self.player(1), lineup)
+        session = self.start_session_with(self.triad, True)
+        self.assertEqual(self.session_deck_ids(session, self.player(1)), lineup.deck_ids)
+        self.assertEqual(self.next_deck_ids(self.player(1)), ())
+        self.assertEqual(self.session_deck_ids(session, self.player(2)), ())
+
+    def test_next_lineup_is_kept_when_the_session_collects_no_decks(self):
+        lineup = self.make_lineup('One')
+        self.league.submit_next_lineup(self.player(1), lineup)
+        session = self.start_session_with(self.triad, False)
+        self.assertEqual(self.session_deck_ids(session, self.player(1)), ())
+        self.assertEqual(self.next_deck_ids(self.player(1)), lineup.deck_ids)
+
+    def test_lineup_must_have_the_template_deck_count(self):
+        short_lineup = BoxLineup(self.make_lineup('One').deck_ids[:2], None)
+        with self.assertRaises(BoxLeagueRuleViolation):
+            self.league.submit_next_lineup(self.player(1), short_lineup)
+
+    def test_trade_secrets_match_waits_for_both_lineups(self):
+        session = self.start_session_with(self.triad, True)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        self.league.submit_session_lineup(match.player_one, self.make_lineup('One'))
+        with self.assertRaises(BoxLineupMissing) as raised:
+            self.league.open_match_session(box_match, match.player_one.user)
+        self.assertEqual(raised.exception.members, [match.player_two])
+
+    def test_trade_secrets_match_starts_with_both_lineups_loaded(self):
+        session = self.start_session_with(self.triad, True)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        lineups_by_seat = {Seat.HOST: self.make_lineup('One'), Seat.GUEST: self.make_lineup('Two')}
+        self.league.submit_session_lineup(match.player_one, lineups_by_seat[Seat.HOST])
+        self.league.submit_session_lineup(match.player_two, lineups_by_seat[Seat.GUEST])
+        trade_secrets_session = self.league.open_match_session(box_match, match.player_one.user)
+        for seat, lineup in lineups_by_seat.items():
+            self.assertEqual(
+                set(trade_secrets_session.decks.filter(seat=seat).values_list('deck_id', flat=True)),
+                set(lineup.deck_ids))
+
+    def test_session_lineup_locks_once_a_trade_secrets_match_starts(self):
+        session = self.start_session_with(self.triad, True)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        original_lineup = self.make_lineup('One')
+        self.league.submit_session_lineup(match.player_one, original_lineup)
+        self.league.submit_session_lineup(match.player_two, self.make_lineup('Two'))
+        self.league.open_match_session(box_match, match.player_one.user)
+        with self.assertRaises(BoxLeagueRuleViolation):
+            self.league.submit_session_lineup(match.player_one, self.make_lineup('Changed'))
+        self.assertEqual(self.session_deck_ids(session, match.player_one), original_lineup.deck_ids)
+
+    def test_next_lineup_can_change_while_the_session_lineup_is_locked(self):
+        session = self.start_session_with(self.triad, True)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        self.league.submit_session_lineup(match.player_one, self.make_lineup('One'))
+        self.league.submit_session_lineup(match.player_two, self.make_lineup('Two'))
+        self.league.open_match_session(box_match, match.player_one.user)
+        next_lineup = self.make_lineup('Next')
+        self.league.submit_next_lineup(match.player_one, next_lineup)
+        self.assertEqual(self.next_deck_ids(match.player_one), next_lineup.deck_ids)
+
+    def test_player_placed_mid_session_brings_their_next_lineup(self):
+        session = self.start_session_with(self.triad, True)
+        newcomer = self.create_member('newcomer')
+        lineup = self.make_lineup('Newcomer')
+        self.league.join(newcomer, lineup)
+        self.league.assign_to_box(newcomer, session.boxes.first())
+        self.assertEqual(self.session_deck_ids(session, newcomer), lineup.deck_ids)
+        self.assertEqual(self.next_deck_ids(newcomer), ())
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES)
+class BoxLeagueTradeSecretsViewTests(BoxLeagueTradeSecretsTestBase):
+    def league_url(self, name, *args):
+        return reverse(name, args=[self.playgroup.slug, self.league.pk, *args])
+
+    def message_texts(self, response):
+        return [str(message) for message in get_messages(response.wsgi_request)]
+
+    def links_for(self, lineup):
+        return '\n'.join(str(deck_id) for deck_id in lineup.deck_ids)
+
+    def submit_decks(self, panel, lineup):
+        return self.client.post(
+            self.league_url('pmc-pg-box-league-decks'),
+            {'panel': panel, 'source': 'links', 'deck_links': self.links_for(lineup)})
+
+    def test_settings_form_saves_the_template_and_deck_options(self):
+        self.client.force_login(self.organizer.user)
+        response = self.client.post(self.league_url('pmc-pg-box-league-edit'), {
+            'name': self.league.name, 'layout': 'linear', 'target_box_size': 3, 'promotion_count': 1,
+            'relegation_count': 1, 'session_length_months': 1, 'trade_secrets_template': self.triad.pk,
+            'is_lineup_required': 'on', 'are_lineups_visible_to_opponents': 'on',
+            'tiers-TOTAL_FORMS': 0, 'tiers-INITIAL_FORMS': 0,
+        })
+        self.assertEqual(response.status_code, 302)
+        self.league.refresh_from_db()
+        self.assertEqual(self.league.trade_secrets_template, self.triad)
+        self.assertTrue(self.league.is_lineup_required)
+        self.assertTrue(self.league.are_lineups_visible_to_opponents)
+
+    def test_settings_form_rejects_required_decks_without_a_template(self):
+        self.client.force_login(self.organizer.user)
+        response = self.client.post(self.league_url('pmc-pg-box-league-edit'), {
+            'name': self.league.name, 'layout': 'linear', 'target_box_size': 3, 'promotion_count': 1,
+            'relegation_count': 1, 'session_length_months': 1, 'is_lineup_required': 'on',
+            'tiers-TOTAL_FORMS': 0, 'tiers-INITIAL_FORMS': 0,
+        })
+        self.assertContains(response, 'Choose a Trade Secrets template to require decks.')
+
+    def test_start_form_defaults_to_the_league_template_and_can_override_it(self):
+        self.require_lineups()
+        self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        start_page = self.client.get(self.league_url('pmc-pg-box-league-start'))
+        self.assertEqual(start_page.context['form'].initial['trade_secrets_template'], self.triad.pk)
+        self.assertTrue(start_page.context['form'].initial['is_lineup_required'])
+
+        self.client.post(self.league_url('pmc-pg-box-league-start'), {
+            'starts_on': '2026-10-01', 'ends_on': '2026-11-01', 'trade_secrets_template': ''})
+        session = self.league.get_active_session()
+        self.assertIsNone(session.trade_secrets_template)
+        self.assertFalse(session.is_lineup_required)
+
+    def test_player_starts_and_resumes_a_trade_secrets_match(self):
+        session = self.start_session_with(self.triad)
+        box_match = self.first_match_of(session, self.player(1))
+        self.client.force_login(self.player(1).user)
+        session_page = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertContains(session_page, 'Start Trade Secrets')
+
+        response = self.client.post(self.league_url('pmc-pg-box-league-match-session', box_match.pk))
+        box_match.refresh_from_db()
+        self.assertEqual(
+            response['Location'],
+            'http://testserver' + reverse(
+                'trade_secrets:session-detail', args=[box_match.trade_secrets_session.code]))
+        session_page = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertContains(session_page, 'Resume Trade Secrets')
+
+    def test_other_players_cannot_start_a_trade_secrets_match(self):
+        session = self.start_session_with(self.triad)
+        box_match = self.first_match_of(session, self.player(1))
+        outsider = next(player for player in self.players if not box_match.match.involves(player))
+        self.client.force_login(outsider.user)
+        response = self.client.post(self.league_url('pmc-pg-box-league-match-session', box_match.pk))
+        self.assertEqual(response.status_code, 403)
+
+    def test_session_without_a_template_offers_no_trade_secrets(self):
+        session = self.start_session_with(None)
+        self.client.force_login(self.player(1).user)
+        session_page = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertNotContains(session_page, 'Trade Secrets')
+
+    def test_result_page_is_filled_in_from_the_trade_secrets_session(self):
+        session = self.start_session_with(self.triad)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        self.league.open_match_session(box_match, match.player_one.user)
+        self.client.force_login(match.player_one.user)
+        with mock.patch(
+                'pmc.models.trade_secrets_engine.games_won', return_value={Seat.HOST: 0, Seat.GUEST: 1}):
+            result_page = self.client.get(self.league_url('pmc-pg-box-league-match-result', box_match.pk))
+        self.assertEqual(result_page.context['form'].initial, {'outcome': 'player_two'})
+        self.assertContains(result_page, 'Filled in from the Trade Secrets session')
+
+    def test_trade_secrets_page_links_back_to_the_league(self):
+        session = self.start_session_with(self.triad)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        trade_secrets_session = self.league.open_match_session(box_match, match.player_one.user)
+        self.client.force_login(match.player_one.user)
+        trade_secrets_page = self.client.get(
+            reverse('trade_secrets:session-detail', args=[trade_secrets_session.code]))
+        self.assertContains(trade_secrets_page, self.league.name)
+        self.assertContains(trade_secrets_page, self.league_url('pmc-pg-box-league-match-result', box_match.pk))
+
+    def test_joining_a_league_that_requires_decks_goes_through_deck_submission(self):
+        self.require_lineups()
+        newcomer = self.create_member('newcomer')
+        self.client.force_login(newcomer.user)
+        league_page = self.client.get(self.league_url('pmc-pg-box-league-detail'))
+        self.assertContains(league_page, self.league_url('pmc-pg-box-league-decks'))
+
+        join_response = self.client.post(self.league_url('pmc-pg-box-league-join'))
+        self.assertRedirects(join_response, self.league_url('pmc-pg-box-league-decks'))
+        self.assertFalse(self.league.is_on_roster(newcomer))
+
+        lineup = self.make_lineup('Newcomer')
+        self.submit_decks('join', lineup)
+        self.assertTrue(self.league.is_on_roster(newcomer))
+        self.assertEqual(self.next_deck_ids(newcomer), lineup.deck_ids)
+
+    def test_joining_with_the_wrong_number_of_decks_is_rejected(self):
+        self.require_lineups()
+        newcomer = self.create_member('newcomer')
+        self.client.force_login(newcomer.user)
+        short_lineup = BoxLineup(self.make_lineup('Newcomer').deck_ids[:2], None)
+        response = self.submit_decks('join', short_lineup)
+        self.assertContains(response, 'exactly 3 decks')
+        self.assertFalse(self.league.is_on_roster(newcomer))
+
+    def test_player_manages_current_and_next_decks(self):
+        self.require_lineups()
+        session = self.start_session_with(self.triad, True)
+        self.client.force_login(self.player(1).user)
+        decks_page = self.client.get(self.league_url('pmc-pg-box-league-decks'))
+        self.assertContains(decks_page, f'Session {session.number}')
+        self.assertContains(decks_page, 'Next Session')
+
+        current_lineup = self.make_lineup('Current')
+        next_lineup = self.make_lineup('Next')
+        self.submit_decks('current', current_lineup)
+        self.submit_decks('next', next_lineup)
+        self.assertEqual(self.session_deck_ids(session, self.player(1)), current_lineup.deck_ids)
+        self.assertEqual(self.next_deck_ids(self.player(1)), next_lineup.deck_ids)
+
+        decks_page = self.client.get(self.league_url('pmc-pg-box-league-decks'))
+        self.assertContains(decks_page, 'Current Deck 1')
+        self.assertContains(decks_page, 'Next Deck 1')
+
+    def test_starting_a_match_without_decks_sends_the_player_to_submit_them(self):
+        self.require_lineups()
+        session = self.start_session_with(self.triad, True)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        self.client.force_login(match.player_one.user)
+        response = self.client.post(self.league_url('pmc-pg-box-league-match-session', box_match.pk))
+        self.assertRedirects(response, self.league_url('pmc-pg-box-league-decks'))
+
+        self.league.submit_session_lineup(match.player_one, self.make_lineup('One'))
+        response = self.client.post(self.league_url('pmc-pg-box-league-match-session', box_match.pk))
+        self.assertIn(f'Waiting on decks from {match.player_two}.', self.message_texts(response))
+        box_match.refresh_from_db()
+        self.assertIsNone(box_match.trade_secrets_session)
+
+    def test_locked_session_decks_cannot_be_changed_from_the_page(self):
+        self.require_lineups()
+        session = self.start_session_with(self.triad, True)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        original_lineup = self.make_lineup('One')
+        self.league.submit_session_lineup(match.player_one, original_lineup)
+        self.league.submit_session_lineup(match.player_two, self.make_lineup('Two'))
+        self.league.open_match_session(box_match, match.player_one.user)
+        self.client.force_login(match.player_one.user)
+        response = self.submit_decks('current', self.make_lineup('Changed'))
+        self.assertIn('Those decks can no longer be changed.', self.message_texts(response))
+        self.assertEqual(self.session_deck_ids(session, match.player_one), original_lineup.deck_ids)
+        self.assertContains(self.client.get(self.league_url('pmc-pg-box-league-decks')), 'Locked')
+
+    def test_opponents_see_decks_only_when_the_league_shows_them(self):
+        self.require_lineups()
+        session = self.start_session_with(self.triad, True)
+        box_match = self.first_match_of(session, self.player(1))
+        match = box_match.match
+        self.league.submit_session_lineup(match.player_two, self.make_lineup('Rival'))
+        self.client.force_login(match.player_one.user)
+        result_url = self.league_url('pmc-pg-box-league-match-result', box_match.pk)
+        self.assertNotContains(self.client.get(result_url), 'Rival Deck 1')
+
+        self.league.are_lineups_visible_to_opponents = True
+        self.league.save()
+        self.assertContains(self.client.get(result_url), 'Rival Deck 1')
+
+    def test_organizers_see_who_has_submitted_decks(self):
+        self.require_lineups()
+        self.league.submit_next_lineup(self.player(1), self.make_lineup('One'))
+        self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        proposal_page = self.client.get(self.league_url('pmc-pg-box-league-detail'), follow=True)
+        self.assertContains(proposal_page, '1 of 9 have submitted decks for this session.')
+        manage_page = self.client.get(self.league_url('pmc-pg-box-league-manage'))
+        self.assertContains(manage_page, 'Next: submitted', count=1)
+        self.assertContains(manage_page, 'Next: not yet', count=8)
+        self.assertNotContains(manage_page, 'One Deck 1')

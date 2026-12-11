@@ -65,6 +65,8 @@ from .models import filter_upcoming_events, get_activity_level
 from .models import Ladder, LadderChallenge, LadderRuleViolation
 from .models import Feature
 from .models import Box, BoxLeague, BoxLeagueSession, BoxLeagueRuleViolation, BoxMatch
+from .models import BoxLineup, BoxLineupMissing
+from trade_secrets.deck_sources import build_deck_source_context, build_deck_source_form
 
 LADDERS_NON_MEMBER_MESSAGE = _('Ladders are only available to playgroup members.')
 LADDER_RESULTS_PAGE_SIZE = 25
@@ -861,7 +863,25 @@ def playgroup_play(request, slug):
 
 
 BoxTier = namedtuple('BoxTier', ['level', 'name', 'summaries', 'is_viewer_tier'])
-BoxRosterRow = namedtuple('BoxRosterRow', ['member', 'box_name', 'is_on_roster', 'is_dropped', 'can_drop'])
+BoxRosterRow = namedtuple('BoxRosterRow', [
+    'member', 'box_name', 'is_on_roster', 'is_dropped', 'can_drop', 'has_session_lineup', 'has_next_lineup'])
+BoxMatchLineup = namedtuple('BoxMatchLineup', ['member', 'decks'])
+BOX_LINEUP_CURRENT = 'current'
+BOX_LINEUP_NEXT = 'next'
+BOX_LINEUP_JOIN = 'join'
+
+
+class BoxLineupPanel(namedtuple('BoxLineupPanel', [
+        'key', 'title', 'description', 'decks', 'required_deck_count', 'is_locked', 'submit_label'])):
+    __slots__ = ()
+
+    def is_complete(self):
+        return len(self.decks) == self.required_deck_count
+
+    def can_change(self):
+        return not self.is_locked
+
+
 BoxResultDay = namedtuple('BoxResultDay', ['day', 'box_matches'])
 BoxBoardTier = namedtuple('BoxBoardTier', ['name', 'boxes'])
 BoxBoardBox = namedtuple('BoxBoardBox', ['summary', 'players'])
@@ -884,7 +904,8 @@ def get_box_league_session_or_404(league, number):
 def get_box_match_or_404(league, box_match_id):
     return get_object_or_404(
         BoxMatch.objects.select_related(
-            'box__session', 'match__player_one__user', 'match__player_two__user', 'match__result'),
+            'box__session__trade_secrets_template', 'match__player_one__user', 'match__player_two__user',
+            'match__result', 'trade_secrets_session'),
         pk=box_match_id, box__session__league=league)
 
 
@@ -898,6 +919,17 @@ def box_league_session_url(session):
         'league_id': session.league_id,
         'number': session.number,
     })
+
+
+def box_match_result_url(league, box_match):
+    return reverse('pmc-pg-box-league-match-result', kwargs={
+        'slug': league.playgroup.slug, 'league_id': league.pk, 'box_match_id': box_match.pk})
+
+
+def trade_secrets_session_url(request, trade_secrets_session):
+    session_path = reverse(
+        'trade_secrets:session-detail', urlconf=settings.ROOT_URLCONF, args=[trade_secrets_session.code])
+    return main_site_url(request, session_path)
 
 
 def keep_selected_tier(request, url):
@@ -936,7 +968,7 @@ def playgroup_box_leagues(request, slug):
 @is_pg_staff
 def create_playgroup_box_league(request, slug):
     playgroup = get_object_or_404(Playgroup, slug=slug, is_global=False)
-    form = BoxLeagueForm(request.POST or None, playgroup=playgroup)
+    form = BoxLeagueForm(request.POST or None, playgroup=playgroup, user=request.user)
     if request.method == 'POST' and form.is_valid():
         league = form.save(commit=False)
         league.playgroup = playgroup
@@ -953,7 +985,7 @@ def create_playgroup_box_league(request, slug):
 def edit_playgroup_box_league(request, slug, league_id):
     league = get_box_league_or_404(slug, league_id)
     form = BoxLeagueForm(request.POST or None, instance=league,
-                         playgroup=league.playgroup)
+                         playgroup=league.playgroup, user=request.user)
     tier_names_by_level = league.get_tier_names_by_level()
     named_level_count = max(tier_names_by_level, default=0)
     tier_formset = BoxLeagueTierNameFormSet(
@@ -1106,7 +1138,22 @@ def build_box_league_viewer_context(league, session, viewer_member, box_summarie
     awaiting_results = session is not None and session.is_active() and bool(viewer_unplayed_matches)
     viewer_next_match = viewer_unplayed_matches[0] if viewer_unplayed_matches else None
     proposal = league.get_proposed_session()
+    viewer_is_playing = active_assignment is not None and not active_assignment.is_dropped()
+    roster_entry = league.get_roster_entry(viewer_member)
+    league_deck_count = league.get_required_deck_count()
+    session_deck_count = active_assignment.session.get_required_deck_count() if viewer_is_playing else None
+    collects_next_lineup = roster_entry is not None and league_deck_count is not None
+    is_next_session_coming = proposal is not None or active_assignment is None
     return {
+        'join_needs_lineup': league_deck_count is not None,
+        'shows_decks_link': session_deck_count is not None or collects_next_lineup,
+        'viewer_needs_session_lineup': (
+            session_deck_count is not None and active_assignment.lineup_decks.count() != session_deck_count),
+        'viewer_needs_next_lineup': (
+            collects_next_lineup and is_next_session_coming
+            and roster_entry.next_lineup_decks.count() != league_deck_count),
+        'viewer_next_match_uses_trade_secrets': (
+            awaiting_results and session.trade_secrets_template_id is not None),
         'next_step_is_due': awaiting_results,
         'viewer_next_match': viewer_next_match,
         'viewer_next_opponent': viewer_next_match.match.get_opponent(viewer_member) if viewer_next_match else None,
@@ -1119,7 +1166,7 @@ def build_box_league_viewer_context(league, session, viewer_member, box_summarie
         'proposal': proposal,
         'is_on_roster': is_on_roster,
         'active_session': active_assignment.session if active_assignment else None,
-        'viewer_is_playing': active_assignment is not None and not active_assignment.is_dropped(),
+        'viewer_is_playing': viewer_is_playing,
         'viewer_has_dropped': active_assignment is not None and active_assignment.is_dropped(),
         'departure_form': build_box_league_departure_form(league, viewer_member),
     }
@@ -1164,8 +1211,14 @@ def render_box_league_session(request, league, session):
     can_organize_session = viewer_is_staff and is_session_open
     placed_player_count = len(assigned_member_ids)
     tiers = group_box_summaries_into_tiers(box_summaries)
+    counts_confirmed_lineups = (
+        viewer_is_staff and session is not None and session.is_proposed()
+        and league.get_required_deck_count() is not None)
     return render(request, 'pmc/pg-box-league-session.html', {
         **build_box_league_viewer_context(league, session, viewer_member, box_summaries),
+        'confirmed_lineup_count': (
+            len(find_member_ids_with_next_lineup(league) & assigned_member_ids)
+            if counts_confirmed_lineups else None),
         'placed_player_count': placed_player_count,
         'add_box_form': BoxAddForm(session=session) if can_organize_session else None,
         'rename_tier_form': BoxTierRenameForm(session=session) if can_organize_session else None,
@@ -1182,8 +1235,24 @@ def render_box_league_session(request, league, session):
     })
 
 
+def find_member_ids_with_next_lineup(league):
+    required_deck_count = league.get_required_deck_count()
+    if required_deck_count is None:
+        return set()
+    return set(league.roster.annotate(
+        next_deck_count=Count('next_lineup_decks')
+    ).filter(next_deck_count=required_deck_count).values_list('member_id', flat=True))
+
+
 def build_box_roster_rows(league, current_session):
     roster_members = [roster_entry.member for roster_entry in league.roster.select_related('member__user')]
+    collects_session_lineups = (
+        current_session is not None and current_session.is_active()
+        and current_session.get_required_deck_count() is not None)
+    member_ids_with_session_lineup = set(
+        current_session.get_complete_lineups_by_member_id()) if collects_session_lineups else set()
+    collects_next_lineups = league.get_required_deck_count() is not None
+    member_ids_with_next_lineup = find_member_ids_with_next_lineup(league)
     roster_member_ids = {member.pk for member in roster_members}
     placements_by_member_id = {
         standing.member.pk: (summary.name, standing)
@@ -1205,6 +1274,12 @@ def build_box_roster_rows(league, current_session):
             is_on_roster=member.pk in roster_member_ids,
             is_dropped=is_dropped,
             can_drop=is_session_active and standing is not None and not is_dropped,
+            has_session_lineup=(
+                member.pk in member_ids_with_session_lineup
+                if collects_session_lineups and standing is not None and not is_dropped else None),
+            has_next_lineup=(
+                member.pk in member_ids_with_next_lineup
+                if collects_next_lineups and member.pk in roster_member_ids else None),
         ))
     return rows
 
@@ -1222,6 +1297,9 @@ def manage_playgroup_box_league(request, slug, league_id):
         'current_session': current_session,
         'proposal': league.get_proposed_session(),
         'roster_rows': build_box_roster_rows(league, current_session),
+        'shows_lineup_column': (
+            league.get_required_deck_count() is not None
+            or (current_session is not None and current_session.get_required_deck_count() is not None)),
         'add_member_form': BoxLeagueAddMemberForm(league=league),
     })
 
@@ -1233,6 +1311,9 @@ def manage_playgroup_box_league(request, slug, league_id):
 def join_box_league(request, slug, league_id):
     league = get_box_league_or_404(slug, league_id)
     viewer_member = get_viewer_member_or_403(request, league.playgroup)
+    if league.get_required_deck_count() is not None:
+        messages.info(request, _('Submit your decks to join this league.'))
+        return redirect_to(request, box_league_url(league, 'pmc-pg-box-league-decks'))
     return run_competition_action(
         request,
         lambda: league.join(viewer_member),
@@ -1436,13 +1517,21 @@ def start_box_league_session(request, slug, league_id):
     today = date.today()
     form = BoxSessionStartForm(
         request.POST or None,
-        initial={'starts_on': today, 'ends_on': league.suggested_end_date(today)},
+        user=request.user,
+        league=league,
+        initial={
+            'starts_on': today,
+            'ends_on': league.suggested_end_date(today),
+            'trade_secrets_template': league.trade_secrets_template_id,
+            'is_lineup_required': league.is_lineup_required,
+        },
     )
     if request.method == 'POST' and form.is_valid():
         return run_competition_action(
             request,
             lambda: league.start_session(
-                form.cleaned_data['starts_on'], form.cleaned_data['ends_on']),
+                form.cleaned_data['starts_on'], form.cleaned_data['ends_on'],
+                form.cleaned_data['trade_secrets_template'], form.cleaned_data['is_lineup_required']),
             _('Session %(number)s has started. Good luck, everyone!') % {'number': proposal.number},
             box_league_session_url(proposal),
         )
@@ -1546,11 +1635,14 @@ def record_box_match_result(request, slug, league_id, box_match_id):
         messages.error(request, _('This match already has a result. Ask an organizer to change it.'))
         return HttpResponseRedirect(box_url)
 
+    trade_secrets_winner = None if match.has_result() else box_match.get_trade_secrets_winner()
     form = BoxMatchOutcomeForm(
         request.POST or None,
         match=match,
         allow_forfeit=is_organizer,
-        initial=BoxMatchOutcomeForm.initial_for(match.result) if match.has_result() else None,
+        initial=(
+            BoxMatchOutcomeForm.initial_for(match.result) if match.has_result()
+            else BoxMatchOutcomeForm.initial_for_winner(match, trade_secrets_winner)),
     )
     if request.method == 'POST' and form.is_valid():
         save_result = league.change_result if match.has_result() else league.record_result
@@ -1566,7 +1658,147 @@ def record_box_match_result(request, slug, league_id, box_match_id):
         'form': form,
         'box_url': box_url,
         'can_clear_result': match.has_result() and not league.involves_dropped_player(box_match),
+        'trade_secrets_winner': trade_secrets_winner,
+        'can_use_trade_secrets': (
+            box_match.trade_secrets_session_id is not None
+            or (box_match.box.session.trade_secrets_template_id is not None and not match.has_result())),
+        'members_missing_lineup': (
+            box_match.box.session.get_members_missing_lineup(match)
+            if box_match.trade_secrets_session_id is None else []),
+        'match_lineups': build_box_match_lineups(league, box_match),
     })
+
+
+def build_box_match_lineups(league, box_match):
+    if not league.are_lineups_visible_to_opponents:
+        return []
+    match = box_match.match
+    complete_lineups_by_member_id = box_match.box.session.get_complete_lineups_by_member_id(match.player_ids)
+    return [
+        BoxMatchLineup(member, [lineup_deck.deck for lineup_deck in complete_lineups_by_member_id[member.pk]])
+        for member in (match.player_one, match.player_two)
+        if member.pk in complete_lineups_by_member_id
+    ]
+
+
+@login_required
+@requires_pg_feature(Feature.Keys.BOX_LEAGUES)
+@require_POST
+@is_pg_member
+def open_box_match_session(request, slug, league_id, box_match_id):
+    league = get_box_league_or_404(slug, league_id)
+    box_match = get_box_match_or_404(league, box_match_id)
+    try:
+        trade_secrets_session = league.open_match_session(box_match, request.user)
+    except BoxLineupMissing as lineup_missing:
+        viewer_member = find_box_league_viewer(request, league)
+        if viewer_member in lineup_missing.members:
+            messages.info(request, _('Submit your decks to start this match.'))
+            return redirect_to(request, box_league_url(league, 'pmc-pg-box-league-decks'))
+        messages.error(request, str(lineup_missing))
+        return redirect_to(request, box_match_result_url(league, box_match))
+    except BoxLeagueRuleViolation as violation:
+        messages.error(request, str(violation))
+        return redirect_to(request, box_league_box_url(box_match.box))
+    return redirect_to(request, trade_secrets_session_url(request, trade_secrets_session))
+
+
+def build_box_lineup_panels(league, viewer_member):
+    panels = []
+    active_assignment = find_active_box_assignment(league, viewer_member)
+    if active_assignment is not None and not active_assignment.is_dropped():
+        session_deck_count = active_assignment.session.get_required_deck_count()
+        if session_deck_count is not None:
+            panels.append(BoxLineupPanel(
+                key=BOX_LINEUP_CURRENT,
+                title=_('Session %(number)s') % {'number': active_assignment.session.number},
+                description=_('The decks you play in this session. They lock when your first Trade Secrets match starts.'),
+                decks=[lineup_deck.deck for lineup_deck in active_assignment.lineup_decks.select_related('deck')],
+                required_deck_count=session_deck_count,
+                is_locked=active_assignment.is_lineup_locked(),
+                submit_label=_('Save Decks'),
+            ))
+    league_deck_count = league.get_required_deck_count()
+    roster_entry = league.get_roster_entry(viewer_member)
+    if league_deck_count is not None and roster_entry is not None:
+        panels.append(BoxLineupPanel(
+            key=BOX_LINEUP_NEXT,
+            title=_('Next Session'),
+            description=_('Submitting decks confirms your spot in the next session. You can change them until it starts.'),
+            decks=[lineup_deck.deck for lineup_deck in roster_entry.next_lineup_decks.select_related('deck')],
+            required_deck_count=league_deck_count,
+            is_locked=False,
+            submit_label=_('Save Decks'),
+        ))
+    if league_deck_count is not None and roster_entry is None:
+        panels.append(BoxLineupPanel(
+            key=BOX_LINEUP_JOIN,
+            title=_('Join %(league)s') % {'league': league.name},
+            description=_('Submit the decks you will play to join. You can change them until the next session starts.'),
+            decks=[],
+            required_deck_count=league_deck_count,
+            is_locked=False,
+            submit_label=_('Join League'),
+        ))
+    return panels
+
+
+def select_box_lineup_panel_to_edit(panels, requested_key):
+    changeable_panels = [panel for panel in panels if panel.can_change()]
+    requested_panel = next((panel for panel in changeable_panels if panel.key == requested_key), None)
+    first_incomplete_panel = next((panel for panel in changeable_panels if not panel.is_complete()), None)
+    return requested_panel or first_incomplete_panel
+
+
+def render_box_league_decks(request, league, panels, editing_panel, submitted_deck_form=None):
+    deck_source_context = build_deck_source_context(
+        request.user, editing_panel.required_deck_count, submitted_deck_form) if editing_panel else {}
+    return render(request, 'pmc/pg-box-league-decks.html', {
+        **deck_source_context,
+        'league': league,
+        'panels': panels,
+        'editing_panel': editing_panel,
+    })
+
+
+@login_required
+@requires_pg_feature(Feature.Keys.BOX_LEAGUES)
+@is_pg_member
+def box_league_decks(request, slug, league_id):
+    league = get_box_league_or_404(slug, league_id)
+    viewer_member = get_viewer_member_or_403(request, league.playgroup)
+    panels = build_box_lineup_panels(league, viewer_member)
+    if not panels:
+        messages.info(request, _('This league is not collecting decks right now.'))
+        return redirect_to(request, box_league_url(league))
+    if request.method != 'POST':
+        return render_box_league_decks(
+            request, league, panels, select_box_lineup_panel_to_edit(panels, request.GET.get('edit')))
+
+    submitted_panel = next(
+        (panel for panel in panels if panel.key == request.POST.get('panel') and panel.can_change()), None)
+    if submitted_panel is None:
+        messages.error(request, _('Those decks can no longer be changed.'))
+        return redirect_to(request, box_league_url(league, 'pmc-pg-box-league-decks'))
+    deck_form = build_deck_source_form(request.POST, request.user, submitted_panel.required_deck_count)
+    if not deck_form.is_valid():
+        return render_box_league_decks(request, league, panels, submitted_panel, deck_form)
+    lineup = BoxLineup(tuple(deck_form.deck_ids), getattr(deck_form, 'source_version', None))
+    if submitted_panel.key == BOX_LINEUP_JOIN:
+        return run_competition_action(
+            request,
+            lambda: league.join(viewer_member, lineup),
+            _('You are in! You will be placed in a box when the next session starts.'),
+            box_league_url(league),
+        )
+    save_lineup = (
+        league.submit_session_lineup if submitted_panel.key == BOX_LINEUP_CURRENT else league.submit_next_lineup)
+    return run_competition_action(
+        request,
+        lambda: save_lineup(viewer_member, lineup),
+        _('Decks saved.'),
+        box_league_url(league, 'pmc-pg-box-league-decks'),
+    )
 
 
 @login_required

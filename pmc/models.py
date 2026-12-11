@@ -35,6 +35,9 @@ import qrcode
 import boto3
 import hashlib
 from decks.models import Deck
+from trade_secrets import engine as trade_secrets_engine
+from trade_secrets.engine import Seat
+from trade_secrets.models import PreloadedLineup, Session as TradeSecretsSession
 
 
 def exclude_upcoming_event_results(qs):
@@ -3104,6 +3107,29 @@ class BoxLeagueRuleViolation(Exception):
     pass
 
 
+class BoxLineupMissing(BoxLeagueRuleViolation):
+    def __init__(self, members):
+        self.members = members
+        super().__init__(
+            _('Waiting on decks from %(names)s.') % {'names': ', '.join(str(member) for member in members)})
+
+
+BoxLineup = namedtuple('BoxLineup', ['deck_ids', 'source_version'])
+
+
+def required_lineup_deck_count(trade_secrets_template, is_lineup_required):
+    if not is_lineup_required or trade_secrets_template is None:
+        return None
+    return trade_secrets_template.deck_count or None
+
+
+def as_box_lineup(lineup_decks):
+    return BoxLineup(
+        deck_ids=tuple(lineup_deck.deck_id for lineup_deck in lineup_decks),
+        source_version=lineup_decks[0].source_version,
+    )
+
+
 BoxStanding = namedtuple('BoxStanding', [
     'rank', 'member', 'played', 'wins', 'ties', 'losses', 'points', 'is_promoted', 'is_relegated',
     'is_dropped', 'is_leaving'])
@@ -3188,6 +3214,16 @@ class BoxLeague(models.Model):
     session_length_months = models.PositiveSmallIntegerField(
         default=1, validators=[MinValueValidator(1)],
         help_text=_('Used to suggest the end date of each session.'))
+    trade_secrets_template = models.ForeignKey(
+        'trade_secrets.SessionTemplate', on_delete=models.RESTRICT, related_name='box_leagues',
+        default=None, null=True, blank=True,
+        help_text=_('Optional. Players get a link from each match to a Trade Secrets session that uses this template. You can choose a different one when starting a session.'))
+    is_lineup_required = models.BooleanField(
+        default=False,
+        help_text=_('Players submit the decks they will play before joining and before each session. Needs a Trade Secrets template.'))
+    are_lineups_visible_to_opponents = models.BooleanField(
+        default=False,
+        help_text=_('The two players in a match can see each other\'s submitted decks before they play.'))
     created_on = models.DateTimeField(auto_now_add=True)
     created_by = models.ForeignKey(
         'auth.User', on_delete=models.SET_NULL, related_name='+',
@@ -3256,13 +3292,24 @@ class BoxLeague(models.Model):
                 if name
             ])
 
-    def join(self, member):
+    def get_required_deck_count(self):
+        return required_lineup_deck_count(self.trade_secrets_template, self.is_lineup_required)
+
+    def get_roster_entry(self, member):
+        if member is None:
+            return None
+        return self.roster.filter(member=member).first()
+
+    def join(self, member, next_lineup=None):
         self._ensure_playgroup_member(member)
         with self._locked():
             if self.roster.filter(member=member).exists():
                 raise BoxLeagueRuleViolation(
                     _('%(name)s is already in this league.') % {'name': member})
-            BoxLeagueMember.objects.create(league=self, member=member)
+            roster_entry = BoxLeagueMember.objects.create(league=self, member=member)
+            if next_lineup is not None:
+                self._ensure_lineup_size(next_lineup, self.get_required_deck_count())
+                roster_entry.replace_next_lineup(next_lineup)
             proposal = self.get_proposed_session()
             if proposal:
                 self._place_in_smallest_bottom_box(proposal, member)
@@ -3277,6 +3324,59 @@ class BoxLeague(models.Model):
                 session__league=self, session__status=BoxLeagueSession.SessionStatuses.PROPOSED, member=member
             ).delete()
             roster_entry.delete()
+
+    def submit_next_lineup(self, member, lineup):
+        with self._locked():
+            roster_entry = self.get_roster_entry(member)
+            if roster_entry is None:
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s is not in this league.') % {'name': member})
+            self._ensure_lineup_size(lineup, self.get_required_deck_count())
+            roster_entry.replace_next_lineup(lineup)
+
+    def submit_session_lineup(self, member, lineup):
+        with self._locked():
+            session = self.get_active_session()
+            assignment = session.assignments.filter(member=member).first() if session else None
+            if assignment is None or assignment.is_dropped():
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s is not playing in the current session.') % {'name': member})
+            if assignment.is_lineup_locked():
+                raise BoxLeagueRuleViolation(
+                    _('Your decks are locked for this session because a Trade Secrets match has started.'))
+            self._ensure_lineup_size(lineup, session.get_required_deck_count())
+            assignment.replace_lineup(lineup)
+
+    def open_match_session(self, box_match, acting_user):
+        self._ensure_participant_or_organizer(box_match.match, acting_user)
+        with self._locked():
+            box_match = BoxMatch.objects.select_related(
+                'match__player_one__user', 'match__player_two__user', 'match__result',
+                'box__session__trade_secrets_template', 'trade_secrets_session',
+            ).get(pk=box_match.pk, box__session__league=self)
+            if box_match.trade_secrets_session_id is not None:
+                return box_match.trade_secrets_session
+            session = box_match.box.session
+            if not session.is_active():
+                raise BoxLeagueRuleViolation(
+                    _('Trade Secrets matches can only be started while the session is active.'))
+            if session.trade_secrets_template_id is None:
+                raise BoxLeagueRuleViolation(
+                    _('This session does not use Trade Secrets.'))
+            if box_match.match.has_result():
+                raise BoxLeagueRuleViolation(
+                    _('This match already has a result.'))
+            members_missing_lineup = session.get_members_missing_lineup(box_match.match)
+            if members_missing_lineup:
+                raise BoxLineupMissing(members_missing_lineup)
+            box_match.trade_secrets_session = TradeSecretsSession.create_for_players(
+                session.trade_secrets_template,
+                host=box_match.match.player_one.user,
+                guest=box_match.match.player_two.user,
+                lineups_by_seat=session.get_preloaded_lineups_by_seat(box_match.match),
+            )
+            box_match.save(update_fields=['trade_secrets_session'])
+            return box_match.trade_secrets_session
 
     def drop_from_session(self, member, acting_user):
         with self._locked():
@@ -3311,8 +3411,10 @@ class BoxLeague(models.Model):
                 assignment.box = box
                 assignment.save(update_fields=['box'])
             else:
-                BoxAssignment.objects.create(
+                assignment = BoxAssignment.objects.create(
                     session=session, box=box, member=member)
+                if session.is_active():
+                    self._move_next_lineup_into(assignment, session.get_required_deck_count())
             if session.is_active():
                 self._create_missing_matches(session, box, member)
 
@@ -3386,7 +3488,10 @@ class BoxLeague(models.Model):
         with self._locked():
             self._require_proposal().delete()
 
-    def start_session(self, starts_on, ends_on):
+    def start_session(self, starts_on, ends_on, trade_secrets_template=None, is_lineup_required=False):
+        if is_lineup_required and trade_secrets_template is None:
+            raise BoxLeagueRuleViolation(
+                _('Choose a Trade Secrets template to require decks.'))
         if ends_on < starts_on:
             raise BoxLeagueRuleViolation(
                 _('The session must end on or after its start date.'))
@@ -3404,9 +3509,14 @@ class BoxLeague(models.Model):
             proposal.starts_on = starts_on
             proposal.ends_on = ends_on
             proposal.started_on = timezone.now()
+            proposal.trade_secrets_template = trade_secrets_template
+            proposal.is_lineup_required = is_lineup_required
             proposal.save()
             for box in proposal.boxes.all():
                 self._create_round_robin(box)
+            required_deck_count = proposal.get_required_deck_count()
+            for assignment in proposal.assignments.all():
+                self._move_next_lineup_into(assignment, required_deck_count)
             return proposal
 
     def record_result(self, box_match, winner, recorded_by, is_forfeit=False):
@@ -3455,6 +3565,24 @@ class BoxLeague(models.Model):
         with transaction.atomic():
             BoxLeague.objects.select_for_update().get(pk=self.pk)
             yield
+
+    def _move_next_lineup_into(self, assignment, required_deck_count):
+        roster_entry = self.get_roster_entry(assignment.member)
+        if required_deck_count is None or roster_entry is None:
+            return
+        next_lineup_decks = list(roster_entry.next_lineup_decks.all())
+        if len(next_lineup_decks) != required_deck_count:
+            return
+        assignment.replace_lineup(as_box_lineup(next_lineup_decks))
+        roster_entry.next_lineup_decks.all().delete()
+
+    @staticmethod
+    def _ensure_lineup_size(lineup, required_deck_count):
+        if required_deck_count is None:
+            raise BoxLeagueRuleViolation(_('Decks are not being collected right now.'))
+        if len(lineup.deck_ids) != required_deck_count:
+            raise BoxLeagueRuleViolation(
+                _('Submit exactly %(count)s decks.') % {'count': required_deck_count})
 
     def _next_session_number(self):
         latest_number = self.sessions.aggregate(
@@ -3687,6 +3815,16 @@ class BoxLeagueMember(models.Model):
     def __str__(self):
         return f'{self.league} - {self.member}'
 
+    def replace_next_lineup(self, lineup):
+        with transaction.atomic():
+            self.next_lineup_decks.all().delete()
+            BoxLeagueMemberDeck.objects.bulk_create(
+                BoxLeagueMemberDeck(
+                    roster_entry=self, deck_id=deck_id,
+                    source_version=lineup.source_version, sort_order=sort_order)
+                for sort_order, deck_id in enumerate(lineup.deck_ids)
+            )
+
 
 class BoxLeagueSession(models.Model):
     class SessionStatuses(models.IntegerChoices):
@@ -3705,6 +3843,10 @@ class BoxLeagueSession(models.Model):
     started_on = models.DateTimeField(default=None, null=True, blank=True)
     result_fingerprint = models.CharField(
         max_length=64, default='', blank=True)
+    trade_secrets_template = models.ForeignKey(
+        'trade_secrets.SessionTemplate', on_delete=models.RESTRICT, related_name='box_league_sessions',
+        default=None, null=True, blank=True)
+    is_lineup_required = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['number']
@@ -3728,6 +3870,43 @@ class BoxLeagueSession(models.Model):
 
     def is_completed(self):
         return self.status == self.SessionStatuses.COMPLETED
+
+    def get_required_deck_count(self):
+        return required_lineup_deck_count(self.trade_secrets_template, self.is_lineup_required)
+
+    def get_complete_lineups_by_member_id(self, member_ids=None):
+        required_deck_count = self.get_required_deck_count()
+        if required_deck_count is None:
+            return {}
+        assignments = self.assignments.prefetch_related(
+            'lineup_decks__deck__set', 'lineup_decks__source_version')
+        if member_ids is not None:
+            assignments = assignments.filter(member_id__in=member_ids)
+        lineup_decks_by_member_id = {
+            assignment.member_id: list(assignment.lineup_decks.all()) for assignment in assignments}
+        return {
+            member_id: lineup_decks
+            for member_id, lineup_decks in lineup_decks_by_member_id.items()
+            if len(lineup_decks) == required_deck_count
+        }
+
+    def get_members_missing_lineup(self, match):
+        if self.get_required_deck_count() is None:
+            return []
+        complete_lineups_by_member_id = self.get_complete_lineups_by_member_id(match.player_ids)
+        return [
+            member for member in (match.player_one, match.player_two)
+            if member.pk not in complete_lineups_by_member_id
+        ]
+
+    def get_preloaded_lineups_by_seat(self, match):
+        complete_lineups_by_member_id = self.get_complete_lineups_by_member_id(match.player_ids)
+        member_ids_by_seat = {Seat.HOST: match.player_one_id, Seat.GUEST: match.player_two_id}
+        return {
+            seat: PreloadedLineup(*as_box_lineup(complete_lineups_by_member_id[member_id]))
+            for seat, member_id in member_ids_by_seat.items()
+            if member_id in complete_lineups_by_member_id
+        }
 
     def get_previous_session(self):
         return self.league.sessions.filter(number__lt=self.number).order_by('-number').first()
@@ -3954,15 +4133,90 @@ class BoxAssignment(models.Model):
     def is_dropped(self):
         return self.dropped_on is not None
 
+    def is_lineup_locked(self):
+        return BoxMatch.objects.filter(
+            box__session_id=self.session_id, trade_secrets_session__isnull=False
+        ).filter(
+            Q(match__player_one_id=self.member_id) | Q(match__player_two_id=self.member_id)
+        ).exists()
+
+    def replace_lineup(self, lineup):
+        with transaction.atomic():
+            self.lineup_decks.all().delete()
+            BoxAssignmentDeck.objects.bulk_create(
+                BoxAssignmentDeck(
+                    assignment=self, deck_id=deck_id,
+                    source_version=lineup.source_version, sort_order=sort_order)
+                for sort_order, deck_id in enumerate(lineup.deck_ids)
+            )
+
+
+class BoxLineupDeck(models.Model):
+    deck = models.ForeignKey(
+        'decks.Deck', on_delete=models.PROTECT, related_name='+')
+    source_version = models.ForeignKey(
+        'lineups.LineupVersion', on_delete=models.SET_NULL, related_name='+',
+        default=None, null=True, blank=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        abstract = True
+        ordering = ['sort_order']
+
+
+class BoxLeagueMemberDeck(BoxLineupDeck):
+    roster_entry = models.ForeignKey(
+        BoxLeagueMember, on_delete=models.CASCADE, related_name='next_lineup_decks')
+
+    class Meta(BoxLineupDeck.Meta):
+        constraints = [
+            UniqueConstraint(fields=['roster_entry', 'deck'],
+                             name='unique_box_league_member_deck'),
+        ]
+
+    def __str__(self):
+        return f'{self.roster_entry} - {self.deck}'
+
+
+class BoxAssignmentDeck(BoxLineupDeck):
+    assignment = models.ForeignKey(
+        BoxAssignment, on_delete=models.CASCADE, related_name='lineup_decks')
+
+    class Meta(BoxLineupDeck.Meta):
+        constraints = [
+            UniqueConstraint(fields=['assignment', 'deck'],
+                             name='unique_box_assignment_deck'),
+        ]
+
+    def __str__(self):
+        return f'{self.assignment} - {self.deck}'
+
 
 class BoxMatch(models.Model):
     box = models.ForeignKey(
         Box, on_delete=models.CASCADE, related_name='box_matches')
     match = models.OneToOneField(
         Match, on_delete=models.CASCADE, related_name='box_match')
+    trade_secrets_session = models.OneToOneField(
+        'trade_secrets.Session', on_delete=models.SET_NULL, related_name='box_match',
+        default=None, null=True, blank=True)
 
     class Meta:
         verbose_name_plural = 'Box matches'
 
     def __str__(self):
         return f'{self.box} - {self.match}'
+
+    def get_trade_secrets_winner(self):
+        session = self.trade_secrets_session
+        if session is None:
+            return None
+        player_one_seat = Seat.GUEST if self.match.player_one.user_id == session.guest_id else Seat.HOST
+        games_won_by_seat = trade_secrets_engine.games_won(session.build_engine_state())
+        player_one_wins = games_won_by_seat[player_one_seat]
+        player_two_wins = games_won_by_seat[trade_secrets_engine.opponent_of(player_one_seat)]
+        if player_one_wins > player_two_wins:
+            return self.match.player_one
+        if player_two_wins > player_one_wins:
+            return self.match.player_two
+        return None
