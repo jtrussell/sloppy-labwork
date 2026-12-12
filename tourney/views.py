@@ -1571,6 +1571,8 @@ def render_missing_matches_dialog(request, tournament, current_stage, error_mess
         'pod_groups': group_planned_matches_by_pod(planned_matches),
         'has_pods': current_stage is not None and current_stage.has_pods(),
         'field_name': MISSING_MATCH_FIELD_NAME,
+        'placement_description': (
+            current_stage.get_pairing_strategy().missing_match_placement_description if planned_matches else ''),
         'error_message': error_message,
     })
 

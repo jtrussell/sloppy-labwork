@@ -57,6 +57,9 @@ class RoundRobinScheduledPairingStrategy(PairingStrategy):
     name = "round_robin_scheduled"
     display_name = "Round Robin"
     description = "Round robin tournament where each player plays every other player once"
+    missing_match_placement_description = (
+        "Matches go into the round they'd normally belong to, replacing a bye where there is one. "
+        "Matches that don't fit an earlier round get a new round.")
 
     def make_pairings_for_players(self, round_obj, stage_players):
         """

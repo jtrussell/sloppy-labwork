@@ -6,7 +6,7 @@
     {% csrf_token %}
     <div class="dialog__body stack stack--md">
         {% if pod_groups %}
-            <p class="text-muted">Matches go into the round they'd normally belong to, replacing a bye where there is one. Matches that don't fit an earlier round get a new round.</p>
+            <p class="text-muted">{{ placement_description }}</p>
             {% if error_message %}
                 <ul class="field__errors"><li>{{ error_message }}</li></ul>
             {% endif %}

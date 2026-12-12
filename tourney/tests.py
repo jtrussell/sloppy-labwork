@@ -4171,6 +4171,7 @@ class RoundRobinMissingMatchesTestCase(PodTestMixin, TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'name="missing_match"', count=5)
         self.assertContains(response, 'replaces bye', count=5)
+        self.assertContains(response, 'replacing a bye where there is one')
 
     def test_adding_all_replaces_byes_in_place(self):
         self._start_stage(5)
@@ -4363,6 +4364,133 @@ class RoundRobinRepackTestCase(PodTestMixin, TestCase):
         call_command('repack_round_robin_rounds', self.tournament.code, stdout=output)
         self.assertIn('7 rounds -> 5 rounds', output.getvalue())
         self.assertEqual(self.stage.rounds.count(), 5)
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class RoundRobinSingleRoundTestCase(PodTestMixin, TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.client.login(username='owner', password='password')
+
+    def _start_stage(self, player_count, pod_names=()):
+        self.tournament, self.stage, self.stage_players = self._create_stage_with_guest_players(
+            player_count, pod_names=pod_names, pairing_strategy='round_robin_single_round', owner=self.owner)
+        self.only_round = self._pair_round(self.stage, 1)
+
+    def _add_late_entry(self):
+        player = Player.objects.create(tournament=self.tournament, nickname='Late Entry')
+        seed = self.stage.stage_players.count() + 1
+        return StagePlayer.objects.create(player=player, stage=self.stage, seed=seed)
+
+    def _plan(self):
+        return self.stage.get_pairing_strategy().plan_missing_matches(self.stage)
+
+    def _stage_matches(self):
+        return Match.objects.filter(round__stage=self.stage)
+
+    def _played_pairs(self):
+        return [
+            frozenset([match.player_one_id, match.player_two_id]) for match in self._stage_matches()]
+
+    def _assert_everyone_plays_everyone_once_without_byes(self, expected_match_count):
+        played_pairs = self._played_pairs()
+        self.assertEqual(len(played_pairs), expected_match_count)
+        self.assertEqual(len(set(played_pairs)), expected_match_count)
+        self.assertFalse(self._stage_matches().filter(player_two__isnull=True).exists())
+        self.assertFalse(MatchResult.objects.filter(match__round__stage=self.stage).exists())
+        self.assertEqual(self.stage.rounds.count(), 1)
+
+    def test_strategy_is_offered_as_round_robin_without_rounds(self):
+        strategy = get_pairing_strategy('round_robin_single_round')
+
+        self.assertEqual(strategy.display_name, 'Round Robin (No Rounds)')
+        self.assertFalse(strategy.is_self_scheduled())
+        self.assertTrue(strategy.lets_players_report_any_pending_match())
+        self.assertTrue(strategy.supports_missing_match_completion())
+
+    def test_even_player_count_puts_every_pair_in_one_round(self):
+        self._start_stage(4)
+
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=6)
+
+    def test_odd_player_count_has_no_byes(self):
+        self._start_stage(5)
+
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=10)
+
+    def test_first_matches_listed_give_every_player_a_game(self):
+        self._start_stage(6)
+
+        first_three_matches = self._stage_matches().order_by('id')[:3]
+
+        players_in_first_matches = {
+            player_id for match in first_three_matches for player_id in (match.player_one_id, match.player_two_id)}
+        self.assertEqual(len(players_in_first_matches), 6)
+
+    def test_pods_play_their_own_round_robin_in_the_same_round(self):
+        self._start_stage(9, pod_names=('Pod A', 'Pod B'))
+
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=10 + 6)
+        self._assert_no_cross_pod_matches(self.stage)
+
+    def test_new_rounds_are_never_offered(self):
+        self._start_stage(4)
+        strategy = self.stage.get_pairing_strategy()
+
+        self.assertFalse(strategy.can_create_new_round(self.stage))
+        self._resolve_round_with_player_one_wins(self.only_round)
+        self.assertTrue(self.only_round.is_complete())
+        self.assertFalse(strategy.can_create_new_round(self.stage))
+
+    def test_complete_round_robin_has_no_missing_matches(self):
+        self._start_stage(5)
+
+        self.assertEqual(self._plan(), [])
+
+    def test_late_entry_is_planned_into_the_existing_round(self):
+        self._start_stage(4)
+        late_entry = self._add_late_entry()
+
+        planned_matches = self._plan()
+
+        self.assertEqual(len(planned_matches), 4)
+        for planned_match in planned_matches:
+            self.assertIn(late_entry, (planned_match.player_one, planned_match.player_two))
+            self.assertEqual(planned_match.round_order, 1)
+            self.assertFalse(planned_match.is_new_round)
+            self.assertFalse(planned_match.replaces_bye)
+
+    def test_adding_missing_matches_keeps_a_single_round(self):
+        self._start_stage(4)
+        self._add_late_entry()
+        keys = [planned_match.key for planned_match in self._plan()]
+
+        response = self.client.post(
+            reverse('tourney:tourney-missing-matches', args=[self.tournament.code]), {'missing_match': keys})
+
+        self.assertEqual(response.status_code, 302)
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=10)
+        self.assertEqual(self._plan(), [])
+
+    def test_dialog_explains_matches_join_the_existing_list(self):
+        self._start_stage(4)
+        self._add_late_entry()
+
+        response = self.client.get(reverse('tourney:tourney-missing-matches', args=[self.tournament.code]))
+
+        self.assertContains(response, 'name="missing_match"', count=4)
+        self.assertContains(response, 'There are no rounds, so they can be played in any order.')
+        self.assertNotContains(response, 'replacing a bye')
+
+    def test_matches_page_alerts_admin_to_missing_matches_and_hides_unmatched_players(self):
+        self._start_stage(4)
+        self._add_late_entry()
+
+        response = self.client.get(reverse('tourney:tourney-detail-matches', args=[self.tournament.code]))
+
+        self.assertEqual(response.context['missing_match_count'], 4)
+        self.assertContains(response, 'Review missing matches')
+        self.assertFalse(response.context['show_unmatched_players'])
 
 
 @override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
