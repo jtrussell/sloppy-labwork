@@ -16,7 +16,6 @@ from .responses import (
     MESSAGE_FLAG_EPHEMERAL,
     RESPONSE_TYPE_PONG,
     RESPONSE_TYPE_CHANNEL_MESSAGE,
-    RESPONSE_TYPE_UPDATE_MESSAGE,
     RESPONSE_TYPE_AUTOCOMPLETE_RESULT,
     RESPONSE_TYPE_MODAL,
 )
@@ -207,11 +206,6 @@ class LineupCommandTest(TestCase):
             lineup=self.private_lineup, name='v1', sort_order=1)
         self.latest_version = LineupVersion.objects.create(
             lineup=self.private_lineup, name='v2', sort_order=2)
-        deck_set = Set.objects.create(
-            id=341, name='Call of the Archons', short_name='CotA', src='https://example.com/cota.png')
-        deck = Deck.objects.create(
-            id='00000000-0000-0000-0000-000000000001', name='The Deck', set=deck_set)
-        LineupVersionDeck.objects.create(version=self.latest_version, deck=deck)
 
         self.public_lineup = Lineup.objects.create(
             owner=self.owner, name='Open Lineup', visibility=Lineup.Visibility.PUBLIC)
@@ -220,6 +214,11 @@ class LineupCommandTest(TestCase):
         self.hidden_public_version = LineupVersion.objects.create(
             lineup=self.public_lineup, name='Secret', sort_order=2,
             visibility_override=LineupVersion.Visibility.UNLISTED)
+        deck_set = Set.objects.create(
+            id=341, name='Call of the Archons', short_name='CotA', src='https://example.com/cota.png')
+        deck = Deck.objects.create(
+            id='00000000-0000-0000-0000-000000000001', name='The Deck', set=deck_set)
+        LineupVersionDeck.objects.create(version=self.public_version, deck=deck)
 
     def show(self, options, user_id='42'):
         return dispatch(Interaction(lineup_payload('show', options, user_id)))
@@ -242,27 +241,34 @@ class LineupCommandTest(TestCase):
         response = dispatch(Interaction(lineup_payload('list', user_id='99')))
         self.assertIn('/lineups/new/', response['data']['content'])
 
-    def test_show_defaults_to_latest_version_with_version_select(self):
-        response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}])
+    def test_show_posts_lineup_in_channel_for_everyone(self):
+        response = self.show([
+            {'name': 'lineup', 'value': self.public_lineup.code},
+            {'name': 'version', 'value': self.public_version.code},
+        ])
         embed = response['data']['embeds'][0]
-        self.assertEqual(embed['title'], 'Vault Tour — v2')
+        self.assertEqual(embed['title'], 'Open Lineup — Only')
         self.assertIn(
             '1. **The Deck** · CotA · '
             '[DoK](https://decksofkeyforge.com/decks/00000000-0000-0000-0000-000000000001) · '
             '[MV](https://www.keyforgegame.com/deck-details/00000000-0000-0000-0000-000000000001)',
             embed['description'])
-        self.assertEqual(response['data']['flags'], MESSAGE_FLAG_EPHEMERAL)
-        select = response['data']['components'][0]['components'][0]
-        self.assertEqual(select['custom_id'], lineup.VERSION_SELECT_CUSTOM_ID)
-        self.assertEqual([option['value'] for option in select['options']],
-                         [self.latest_version.code, self.older_version.code])
+        self.assertNotIn('flags', response['data'])
+        self.assertEqual(response['data']['components'], [])
+
+    def test_show_defaults_to_latest_shareable_version(self):
+        self.older_version.visibility_override = LineupVersion.Visibility.PUBLIC
+        self.older_version.save()
+        response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}])
+        self.assertEqual(response['data']['embeds'][0]['title'], 'Vault Tour — v1')
+        self.assertNotIn('flags', response['data'])
 
     def test_show_accepts_own_lineup_and_version_by_name(self):
         response = self.show([
-            {'name': 'lineup', 'value': 'vault tour'},
-            {'name': 'version', 'value': 'V1'},
+            {'name': 'lineup', 'value': 'open lineup'},
+            {'name': 'version', 'value': 'ONLY'},
         ])
-        self.assertEqual(response['data']['embeds'][0]['title'], 'Vault Tour — v1')
+        self.assertEqual(response['data']['embeds'][0]['title'], 'Open Lineup — Only')
 
     def test_show_hides_private_lineup_from_others(self):
         response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}], user_id='99')
@@ -272,23 +278,19 @@ class LineupCommandTest(TestCase):
         response = self.show([{'name': 'lineup', 'value': self.public_lineup.code}], user_id='7')
         embed = response['data']['embeds'][0]
         self.assertEqual(embed['title'], 'Open Lineup — Only')
-        self.assertEqual(response['data']['components'], [])
+        self.assertNotIn('flags', response['data'])
 
-    def test_post_in_channel_refuses_private_lineup(self):
+    def test_show_refuses_own_private_lineup(self):
+        response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}])
+        self.assertEqual(response['data']['content'], lineup.PRIVATE_LINEUP_MESSAGE)
+        self.assertEqual(response['data']['flags'], MESSAGE_FLAG_EPHEMERAL)
+
+    def test_show_refuses_requested_private_version(self):
         response = self.show([
             {'name': 'lineup', 'value': self.private_lineup.code},
-            {'name': 'post-in-channel', 'value': True},
+            {'name': 'version', 'value': self.latest_version.code},
         ])
         self.assertEqual(response['data']['content'], lineup.PRIVATE_LINEUP_MESSAGE)
-
-    def test_post_in_channel_posts_public_lineup_without_components(self):
-        response = self.show([
-            {'name': 'lineup', 'value': self.public_lineup.code},
-            {'name': 'version', 'value': self.public_version.code},
-            {'name': 'post-in-channel', 'value': True},
-        ])
-        self.assertNotIn('flags', response['data'])
-        self.assertEqual(response['data']['components'], [])
 
     def test_lineup_autocomplete_suggests_only_own_lineups(self):
         Lineup.objects.create(owner=self.stranger, name='Vault Rival')
@@ -305,17 +307,6 @@ class LineupCommandTest(TestCase):
             {'name': 'version', 'type': 3, 'value': '', 'focused': True},
         ], user_id='99')))
         self.assertEqual([c['value'] for c in response['data']['choices']], [self.public_version.code])
-
-    def test_version_select_updates_message(self):
-        response = dispatch(Interaction(component_payload(
-            lineup.VERSION_SELECT_CUSTOM_ID, [self.older_version.code])))
-        self.assertEqual(response['type'], RESPONSE_TYPE_UPDATE_MESSAGE)
-        self.assertEqual(response['data']['embeds'][0]['title'], 'Vault Tour — v1')
-
-    def test_version_select_rejects_versions_the_user_cannot_view(self):
-        response = dispatch(Interaction(component_payload(
-            lineup.VERSION_SELECT_CUSTOM_ID, [self.older_version.code], user_id='99')))
-        self.assertEqual(response['data']['content'], lineup.VERSION_NOT_FOUND_MESSAGE)
 
 
 class HelpCommandTest(SimpleTestCase):
@@ -335,7 +326,7 @@ class HelpCommandTest(SimpleTestCase):
         self.assertEqual(embed['title'], '/lineup')
         self.assertIn('`/lineup list`', embed['description'])
         self.assertIn(
-            '`/lineup show lineup:<text> [version:<text>] [post-in-channel:<true/false>]`',
+            '`/lineup show lineup:<text> [version:<text>]`',
             embed['description'])
         self.assertIn(lineup.HELP_TEXT, embed['description'])
 

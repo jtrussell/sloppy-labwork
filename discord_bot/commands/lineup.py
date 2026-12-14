@@ -1,8 +1,7 @@
 from django.db.models import Count
 from decks.models import Deck
-from lineups.models import Lineup, LineupVersion
+from lineups.models import Lineup
 from ..accounts import account_not_linked_message, get_site_user_for_discord_id
-from ..interactions import CUSTOM_ID_SEPARATOR
 from ..links import absolute_url
 from ..text import truncate
 from ..registry import (
@@ -10,17 +9,12 @@ from ..registry import (
     COMMAND_TYPE_CHAT_INPUT,
     OPTION_TYPE_SUB_COMMAND,
     OPTION_TYPE_STRING,
-    OPTION_TYPE_BOOLEAN,
     choice,
 )
 from ..responses import (
     ephemeral_message,
     embed_message,
-    update_message,
     autocomplete_choices,
-    action_row,
-    string_select,
-    select_option,
 )
 
 COMMAND_NAME = 'lineup'
@@ -28,8 +22,6 @@ SUBCOMMAND_LIST = 'list'
 SUBCOMMAND_SHOW = 'show'
 OPTION_LINEUP = 'lineup'
 OPTION_VERSION = 'version'
-OPTION_POST_IN_CHANNEL = 'post-in-channel'
-VERSION_SELECT_CUSTOM_ID = CUSTOM_ID_SEPARATOR.join([COMMAND_NAME, 'version'])
 
 LIST_LIMIT = 10
 MAX_CHOICES = 25
@@ -69,16 +61,10 @@ definition = {
                 },
                 {
                     'name': OPTION_VERSION,
-                    'description': 'Lineup version (defaults to the latest)',
+                    'description': 'Lineup version (defaults to the latest public or unlisted version)',
                     'type': OPTION_TYPE_STRING,
                     'required': False,
                     'autocomplete': True,
-                },
-                {
-                    'name': OPTION_POST_IN_CHANNEL,
-                    'description': 'Post the lineup in this channel instead of only showing it to you',
-                    'type': OPTION_TYPE_BOOLEAN,
-                    'required': False,
                 },
             ],
         },
@@ -113,6 +99,15 @@ def find_viewable_version(lineup, version_value, user):
     if version is None or not version.can_view(user):
         return None
     return version
+
+
+def is_shareable(version):
+    return version.get_effective_visibility() in SHAREABLE_VISIBILITIES
+
+
+def find_latest_shareable_version(lineup, user):
+    versions_newest_first = get_visible_versions_newest_first(lineup, user)
+    return next((version for version in versions_newest_first if is_shareable(version)), None)
 
 
 def describe_lineup_in_list(lineup):
@@ -150,21 +145,6 @@ def build_version_embed(version):
     }
 
 
-def build_version_select_components(lineup, selected_version, user):
-    versions = list(get_visible_versions_newest_first(lineup, user)[:MAX_CHOICES])
-    if len(versions) < 2:
-        return []
-    options = [
-        select_option(
-            truncate(version.name, MAX_CHOICE_NAME_LENGTH),
-            version.code,
-            default=version.pk == selected_version.pk,
-        )
-        for version in versions
-    ]
-    return [action_row(string_select(VERSION_SELECT_CUSTOM_ID, options, placeholder='Switch version'))]
-
-
 def list_lineups(interaction, user):
     if not user.is_authenticated:
         return ephemeral_message(account_not_linked_message())
@@ -188,16 +168,14 @@ def show_lineup(interaction, user):
     lineup = find_viewable_lineup(interaction.option(OPTION_LINEUP), user)
     if lineup is None:
         return ephemeral_message(LINEUP_NOT_FOUND_MESSAGE)
-    version = find_viewable_version(lineup, interaction.option(OPTION_VERSION), user)
-    if version is None:
+    requested_version = interaction.option(OPTION_VERSION)
+    viewable_version = find_viewable_version(lineup, requested_version, user)
+    if viewable_version is None:
         return ephemeral_message(VERSION_NOT_FOUND_MESSAGE)
-    embed = build_version_embed(version)
-    if interaction.option(OPTION_POST_IN_CHANNEL, False):
-        if version.get_effective_visibility() not in SHAREABLE_VISIBILITIES:
-            return ephemeral_message(PRIVATE_LINEUP_MESSAGE)
-        return embed_message([embed])
-    components = build_version_select_components(lineup, version, user)
-    return embed_message([embed], components=components, ephemeral=True)
+    version = viewable_version if requested_version else find_latest_shareable_version(lineup, user)
+    if version is None or not is_shareable(version):
+        return ephemeral_message(PRIVATE_LINEUP_MESSAGE)
+    return embed_message([build_version_embed(version)])
 
 
 SUBCOMMAND_HANDLERS = {
@@ -237,27 +215,15 @@ def autocomplete(interaction):
     return autocomplete_choices([])
 
 
-def handle_version_select(interaction):
-    user = get_site_user_for_discord_id(interaction.user_id)
-    selected_code = next(iter(interaction.selected_values), None)
-    version = LineupVersion.objects.select_related(
-        'lineup__format').filter(code=selected_code).first()
-    if version is None or not version.can_view(user):
-        return ephemeral_message(VERSION_NOT_FOUND_MESSAGE)
-    components = build_version_select_components(version.lineup, version, user)
-    return update_message([build_version_embed(version)], components=components)
-
-
 HELP_TEXT = (
     'Your Discord account must be linked to your Sloppy Labwork account to see your own lineups. '
     'Paste a lineup code (e.g. `lnp_ABC123`) to view someone else\'s public or unlisted lineup. '
-    '`post-in-channel` only works for public or unlisted lineups.'
+    'Lineups are posted in the channel for everyone, so only public or unlisted lineups can be shown.'
 )
 
 command = Command(
     definition,
     handle,
     autocomplete=autocomplete,
-    component=handle_version_select,
     help_text=HELP_TEXT,
 )
