@@ -12,91 +12,27 @@
 
 <div class="stack stack--xl">
 <section class="stack stack--sm">
-    <h2>Tournaments I Admin</h2>
-
-    {% if admin_tournaments %}
-        <table class="tournament-table">
-            <thead>
-                <tr>
-                    <th>Tournament</th>
-                    <th class="tournament-table__created">Created</th>
-                    <th>Status</th>
-                    <th><span class="sr-only">Actions</span></th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for tournament in admin_tournaments %}
-                <tr>
-                    <td>
-                        <a href="{% url 'tourney:tourney-detail-home' tournament.code %}">{{ tournament.name }}</a>
-                    </td>
-                    <td class="tournament-table__created">{{ tournament.created_on|date:"M d, Y" }}</td>
-                    <td>
-                        {% if tournament.is_closed %}
-                            <span class="badge badge--danger">Closed</span>
-                        {% elif tournament.is_accepting_registrations %}
-                            <span class="badge badge--success">Open Registration</span>
-                        {% else %}
-                            <span class="badge">In Progress</span>
-                        {% endif %}
-                    </td>
-                    <td class="tournament-table__actions">
-                        <details class="action-menu">
-                            <summary class="action-menu__trigger" aria-label="Actions for {{ tournament.name }}">{% include "components/icon.html" with name="more" %}</summary>
-                            <ul class="action-menu__list">
-                                <li><a class="action-menu__item" href="{% url 'tourney:tourney-edit-tournament' tournament.code %}">Edit tournament</a></li>
-                                <li><a class="action-menu__item" href="{% url 'tourney:tourney-copy-tournament' tournament.code %}">Copy tournament</a></li>
-                                <li><a class="action-menu__item" href="{% url 'tourney:tourney-manage-players' tournament.code %}">Manage players</a></li>
-                            </ul>
-                        </details>
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-        {% include "components/pagination.html" with page_obj=admin_tournaments page_param="admin_page" label="Tournaments I admin pages" %}
+    <div class="section-header">
+        <h2>Tournaments I'm Playing In</h2>
+        <a href="{% url 'tourney:tourney-playing-list' %}">View all</a>
+    </div>
+    {% if player_tournaments %}
+        {% include "tourney/partials/player-tournament-table.html" with tournaments=player_tournaments %}
     {% else %}
-        {% url 'tourney:tourney-create-tournament' as create_tournament_url %}
-        {% include "components/empty-state.html" with message="You haven't created any tournaments yet." action_url=create_tournament_url action_label="Create Tournament" action_is_primary=True %}
+        {% include "components/empty-state.html" with message="You're not playing in any open tournaments." %}
     {% endif %}
 </section>
 
 <section class="stack stack--sm">
-    <h2>Tournaments I'm Playing In</h2>
-    {% if player_tournaments %}
-        <div class="table-scroll">
-        <table>
-            <thead>
-                <tr>
-                    <th>Tournament</th>
-                    <th>Created</th>
-                    <th>Status</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for tournament in player_tournaments %}
-                <tr>
-                    <td>
-                        <a href="{% url 'tourney:tourney-detail-home' tournament.code %}">{{ tournament.name }}</a>
-                    </td>
-                    <td>{{ tournament.created_on|date:"M d, Y" }}</td>
-                    <td>
-                        {% if tournament.is_closed %}
-                            <span class="badge badge--danger">Closed</span>
-                        {% elif tournament.is_accepting_registrations %}
-                            <span class="badge badge--success">Open Registration</span>
-                        {% else %}
-                            <span class="badge">In Progress</span>
-                        {% endif %}
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-        </div>
-        {% include "components/pagination.html" with page_obj=player_tournaments page_param="player_page" label="Tournaments I'm playing in pages" %}
+    <div class="section-header">
+        <h2>Tournaments I Admin</h2>
+        <a href="{% url 'tourney:tourney-admin-list' %}">View all</a>
+    </div>
+    {% if admin_tournaments %}
+        {% include "tourney/partials/admin-tournament-table.html" with tournaments=admin_tournaments %}
     {% else %}
-        {% include "components/empty-state.html" with message="You're not registered for any tournaments." %}
+        {% url 'tourney:tourney-create-tournament' as create_tournament_url %}
+        {% include "components/empty-state.html" with message="You don't admin any open tournaments." action_url=create_tournament_url action_label="Create Tournament" action_is_primary=True %}
     {% endif %}
 </section>
 </div>

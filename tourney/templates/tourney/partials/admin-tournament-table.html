@@ -1,0 +1,31 @@
+<table class="tournament-table">
+    <thead>
+        <tr>
+            <th>Tournament</th>
+            <th class="tournament-table__created">Created</th>
+            <th>Status</th>
+            <th><span class="sr-only">Actions</span></th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for tournament in tournaments %}
+        <tr>
+            <td>
+                <a href="{% url 'tourney:tourney-detail-home' tournament.code %}">{{ tournament.name }}</a>
+            </td>
+            <td class="tournament-table__created">{{ tournament.created_on|date:"M d, Y" }}</td>
+            <td>{% include "tourney/partials/tournament-status-badge.html" %}</td>
+            <td class="tournament-table__actions">
+                <details class="action-menu">
+                    <summary class="action-menu__trigger" aria-label="Actions for {{ tournament.name }}">{% include "components/icon.html" with name="more" %}</summary>
+                    <ul class="action-menu__list">
+                        <li><a class="action-menu__item" href="{% url 'tourney:tourney-edit-tournament' tournament.code %}">Edit tournament</a></li>
+                        <li><a class="action-menu__item" href="{% url 'tourney:tourney-copy-tournament' tournament.code %}">Copy tournament</a></li>
+                        <li><a class="action-menu__item" href="{% url 'tourney:tourney-manage-players' tournament.code %}">Manage players</a></li>
+                    </ul>
+                </details>
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>

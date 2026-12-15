@@ -5,6 +5,8 @@ app_name = 'tourney'
 
 urlpatterns = [
     path('', views.my_tournaments, name='tourney-my-tournaments'),
+    path('playing/', views.tournaments_playing_in, name='tourney-playing-list'),
+    path('administering/', views.tournaments_administering, name='tourney-admin-list'),
     path('create/', views.create_tournament, name='tourney-create-tournament'),
     path('create/from-event/<int:event_id>/',
          views.create_tournament_from_event, name='tourney-create-from-event'),

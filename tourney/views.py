@@ -5,7 +5,8 @@ from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.db import transaction, IntegrityError
 from django.db import models
-from django.db.models import Q, F, Case, When, Value, IntegerField
+from django.db.models import Q, F, Case, Count, When, Value, IntegerField, OuterRef, Subquery
+from django.db.models.functions import Coalesce
 from django.http import Http404, HttpResponse, HttpResponseNotAllowed, HttpResponseRedirect
 from django.shortcuts import render, get_object_or_404
 from django.urls import reverse
@@ -323,42 +324,100 @@ def group_matches_by_pod(matches, pods):
     return pod_groups
 
 
-@login_required
-def my_tournaments(request):
+MY_TOURNAMENTS_PREVIEW_SIZE = 10
+TOURNAMENT_LIST_PAGE_SIZE = 20
+TOURNAMENT_STATUS_FILTERS = {
+    'registration': ('Open Registration', Q(is_closed=False, is_accepting_registrations=True)),
+    'in_progress': ('In Progress', Q(is_closed=False, is_accepting_registrations=False)),
+    'closed': ('Closed', Q(is_closed=True)),
+}
+
+
+def order_tournaments_by_status(tournaments):
     status_order = Case(
         When(is_closed=True, then=Value(2)),
         When(is_accepting_registrations=True, then=Value(1)),
         default=Value(0),
         output_field=IntegerField()
     )
+    return tournaments.annotate(status_order=status_order).order_by('status_order', '-created_on', '-id')
 
-    admin_tournaments = Tournament.objects.filter(
-        models.Q(owner=request.user) |
-        models.Q(tournament_admins__user=request.user)
-    ).distinct().annotate(
-        status_order=status_order
-    ).order_by('status_order', '-created_on')
 
-    player_tournaments = Tournament.objects.filter(
-        players__user=request.user
-    ).annotate(
-        status_order=status_order
-    ).order_by('status_order', '-created_on')
+def count_pending_matches_of(user):
+    is_active_player_one = Q(
+        player_one__player__user=user, player_one__player__status=Player.PlayerStatus.ACTIVE)
+    is_active_player_two = Q(
+        player_two__player__user=user, player_two__player__status=Player.PlayerStatus.ACTIVE)
+    pending_match_counts = Match.objects.filter(
+        is_active_player_one | is_active_player_two,
+        round__stage__tournament=OuterRef('pk'),
+        round__stage__tournament__is_closed=False,
+        player_two__isnull=False,
+        result__isnull=True,
+    ).order_by().values('round__stage__tournament').annotate(total=Count('pk')).values('total')
+    return Coalesce(Subquery(pending_match_counts, output_field=IntegerField()), Value(0))
 
-    admin_paginator = Paginator(admin_tournaments, 10)
-    player_paginator = Paginator(player_tournaments, 10)
 
-    admin_page = request.GET.get('admin_page', 1)
-    player_page = request.GET.get('player_page', 1)
+def find_tournaments_user_plays_in(user):
+    return order_tournaments_by_status(
+        Tournament.objects.filter(players__user=user).annotate(
+            pending_match_count=count_pending_matches_of(user)))
 
-    admin_tournaments_page = admin_paginator.get_page(admin_page)
-    player_tournaments_page = player_paginator.get_page(player_page)
 
-    context = {
-        'admin_tournaments': admin_tournaments_page,
-        'player_tournaments': player_tournaments_page,
-    }
-    return render(request, 'tourney/my-tournaments.html', context)
+def find_tournaments_user_admins(user):
+    return order_tournaments_by_status(Tournament.objects.filter(
+        Q(owner=user) | Q(tournament_admins__user=user)).distinct())
+
+
+@login_required
+def my_tournaments(request):
+    return render(request, 'tourney/my-tournaments.html', {
+        'player_tournaments': find_tournaments_user_plays_in(
+            request.user).filter(is_closed=False)[:MY_TOURNAMENTS_PREVIEW_SIZE],
+        'admin_tournaments': find_tournaments_user_admins(
+            request.user).filter(is_closed=False)[:MY_TOURNAMENTS_PREVIEW_SIZE],
+    })
+
+
+def render_filtered_tournament_list(request, tournaments, title, table_template, empty_message):
+    search_query = request.GET.get('q', '').strip()
+    selected_status = request.GET.get('status', '')
+    if search_query:
+        tournaments = tournaments.filter(name__icontains=search_query)
+    if selected_status in TOURNAMENT_STATUS_FILTERS:
+        _label, status_condition = TOURNAMENT_STATUS_FILTERS[selected_status]
+        tournaments = tournaments.filter(status_condition)
+    else:
+        selected_status = ''
+
+    return render(request, 'tourney/tournament-list.html', {
+        'title': title,
+        'table_template': table_template,
+        'tournaments': Paginator(tournaments, TOURNAMENT_LIST_PAGE_SIZE).get_page(request.GET.get('page', 1)),
+        'search_query': search_query,
+        'selected_status': selected_status,
+        'status_choices': [(value, label) for value, (label, _condition) in TOURNAMENT_STATUS_FILTERS.items()],
+        'is_filtered': bool(search_query or selected_status),
+        'empty_message': empty_message,
+    })
+
+
+@login_required
+def tournaments_playing_in(request):
+    return render_filtered_tournament_list(
+        request, find_tournaments_user_plays_in(request.user),
+        title="Tournaments I'm Playing In",
+        table_template='tourney/partials/player-tournament-table.html',
+        empty_message="You're not registered for any tournaments.")
+
+
+@login_required
+def tournaments_administering(request):
+    return render_filtered_tournament_list(
+        request, find_tournaments_user_admins(request.user),
+        title='Tournaments I Admin',
+        table_template='tourney/partials/admin-tournament-table.html',
+        empty_message="You don't admin any tournaments yet.")
 
 
 MINIMUM_PLAYERS_FOR_A_ROUND = 2

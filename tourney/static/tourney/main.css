@@ -385,6 +385,7 @@
 
 .tournament-table__created {
   display: none;
+  white-space: nowrap;
 }
 
 @media (min-width: 550px) {

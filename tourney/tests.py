@@ -7318,3 +7318,208 @@ class SwissLossLimitTestCase(TestCase):
         self.assertTrue(elimination_form.is_valid(), elimination_form.errors)
         self.assertEqual(swiss_form.cleaned_data['main_drop_after_losses'], 2)
         self.assertIsNone(elimination_form.cleaned_data['main_drop_after_losses'])
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class TournamentListTestCase(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('lister', 'lister@test.com', 'password')
+        self.opponent_user = User.objects.create_user('opponent', 'opponent@test.com', 'password')
+        self.client.login(username='lister', password='password')
+
+    def _create_tournament(self, name, owner=None, **fields):
+        return Tournament.objects.create(name=name, owner=owner, **fields)
+
+    def _join(self, tournament, user=None, status=Player.PlayerStatus.ACTIVE):
+        return Player.objects.create(tournament=tournament, user=user or self.user, status=status)
+
+    def _create_played_in_tournament(self, name, **fields):
+        tournament = self._create_tournament(name, **fields)
+        self._join(tournament)
+        return tournament
+
+    def _add_match_against_opponent(self, tournament, player, has_result=False, is_bye=False):
+        stage, _created = Stage.objects.get_or_create(
+            tournament=tournament, order=1, defaults={'name': 'Main Stage', 'pairing_strategy': 'swiss'})
+        round_obj, _created = Round.objects.get_or_create(stage=stage, order=1)
+        opponent, _created = Player.objects.get_or_create(tournament=tournament, user=self.opponent_user)
+        reporter, _created = StagePlayer.objects.get_or_create(player=player, stage=stage, defaults={'seed': 1})
+        opposing_stage_player, _created = StagePlayer.objects.get_or_create(
+            player=opponent, stage=stage, defaults={'seed': 2})
+        match = Match.objects.create(
+            round=round_obj, player_one=reporter, player_two=None if is_bye else opposing_stage_player)
+        if has_result:
+            MatchResult.objects.create(match=match, winner=reporter)
+        return match
+
+    def _names(self, tournaments):
+        return [tournament.name for tournament in tournaments]
+
+    def _pending_match_count(self, response, tournament):
+        return next(
+            listed.pending_match_count for listed in response.context['player_tournaments']
+            if listed.pk == tournament.pk)
+
+    def test_playing_list_comes_before_admin_list(self):
+        self._create_played_in_tournament('Played Open')
+        self._create_tournament('Owned Open', owner=self.user)
+
+        content = self.client.get(reverse('tourney:tourney-my-tournaments')).content.decode()
+
+        self.assertLess(content.index("Tournaments I'm Playing In"), content.index('Tournaments I Admin'))
+        self.assertLess(content.index('Played Open'), content.index('Owned Open'))
+
+    def test_closed_tournaments_are_left_off_the_main_page(self):
+        self._create_played_in_tournament('Played Open')
+        self._create_played_in_tournament('Played Closed', is_closed=True)
+        self._create_tournament('Owned Open', owner=self.user)
+        self._create_tournament('Owned Closed', owner=self.user, is_closed=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._names(response.context['player_tournaments']), ['Played Open'])
+        self.assertEqual(self._names(response.context['admin_tournaments']), ['Owned Open'])
+        self.assertNotContains(response, 'Played Closed')
+        self.assertNotContains(response, 'Owned Closed')
+
+    def test_main_page_caps_each_list_and_links_to_the_full_lists(self):
+        for number in range(12):
+            self._create_played_in_tournament(f'Played {number}')
+            self._create_tournament(f'Owned {number}', owner=self.user)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(len(response.context['player_tournaments']), 10)
+        self.assertEqual(len(response.context['admin_tournaments']), 10)
+        self.assertContains(response, reverse('tourney:tourney-playing-list'))
+        self.assertContains(response, reverse('tourney:tourney-admin-list'))
+        self.assertNotContains(response, 'class="pagination"')
+
+    def test_main_page_explains_when_only_closed_tournaments_exist(self):
+        self._create_played_in_tournament('Played Closed', is_closed=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertContains(response, 'not playing in any open tournaments')
+        self.assertContains(response, reverse('tourney:tourney-playing-list'))
+
+    def test_pending_matches_are_counted_for_the_player(self):
+        tournament = self._create_played_in_tournament('Played Open', is_accepting_registrations=False)
+        player = tournament.players.get(user=self.user)
+        self._add_match_against_opponent(tournament, player)
+        self._add_match_against_opponent(tournament, player)
+        self._add_match_against_opponent(tournament, player, has_result=True)
+        self._add_match_against_opponent(tournament, player, is_bye=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 2)
+        self.assertContains(response, '2 pending')
+
+    def test_tournament_without_pending_matches_shows_no_pending_badge(self):
+        tournament = self._create_played_in_tournament('Played Open')
+        self._add_match_against_opponent(tournament, tournament.players.get(user=self.user), has_result=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 0)
+        self.assertNotContains(response, 'pending</span>')
+
+    def test_pending_matches_of_other_players_are_not_counted(self):
+        tournament = self._create_played_in_tournament('Played Open')
+        third_user = User.objects.create_user('third', 'third@test.com', 'password')
+        self._add_match_against_opponent(tournament, self._join(tournament, user=third_user))
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 0)
+
+    def test_dropped_player_has_no_pending_matches(self):
+        tournament = self._create_tournament('Played Open')
+        player = self._join(tournament, status=Player.PlayerStatus.DROPPED)
+        self._add_match_against_opponent(tournament, player)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 0)
+
+    def test_closed_tournament_has_no_pending_matches_on_the_full_list(self):
+        tournament = self._create_played_in_tournament('Played Closed', is_closed=True)
+        self._add_match_against_opponent(tournament, tournament.players.get(user=self.user))
+
+        response = self.client.get(reverse('tourney:tourney-playing-list'))
+
+        self.assertEqual(response.context['tournaments'][0].pending_match_count, 0)
+        self.assertNotContains(response, 'pending</span>')
+
+    def test_playing_list_includes_closed_tournaments_and_only_ones_i_play_in(self):
+        self._create_played_in_tournament('Played Open')
+        self._create_played_in_tournament('Played Closed', is_closed=True)
+        self._create_tournament('Owned Open', owner=self.user)
+        self._create_tournament('Somebody Else', owner=self.opponent_user)
+
+        response = self.client.get(reverse('tourney:tourney-playing-list'))
+
+        self.assertEqual(self._names(response.context['tournaments']), ['Played Open', 'Played Closed'])
+        self.assertContains(response, 'Pending Matches')
+
+    def test_admin_list_includes_owned_and_co_administered_tournaments(self):
+        self._create_tournament('Owned Closed', owner=self.user, is_closed=True)
+        co_administered = self._create_tournament('Co Administered', owner=self.opponent_user)
+        TournamentAdmin.objects.create(tournament=co_administered, user=self.user)
+        self._create_played_in_tournament('Played Open')
+
+        response = self.client.get(reverse('tourney:tourney-admin-list'))
+
+        self.assertEqual(self._names(response.context['tournaments']), ['Co Administered', 'Owned Closed'])
+        self.assertContains(response, 'Copy tournament')
+
+    def test_status_filter_narrows_the_list(self):
+        self._create_played_in_tournament('Registering')
+        self._create_played_in_tournament('Underway', is_accepting_registrations=False)
+        self._create_played_in_tournament('Finished', is_closed=True)
+        url = reverse('tourney:tourney-playing-list')
+
+        names_by_status = {
+            status: self._names(self.client.get(url, {'status': status}).context['tournaments'])
+            for status in ('registration', 'in_progress', 'closed', 'nonsense')
+        }
+
+        self.assertEqual(names_by_status['registration'], ['Registering'])
+        self.assertEqual(names_by_status['in_progress'], ['Underway'])
+        self.assertEqual(names_by_status['closed'], ['Finished'])
+        self.assertEqual(names_by_status['nonsense'], ['Underway', 'Registering', 'Finished'])
+
+    def test_search_filters_by_name_and_combines_with_status(self):
+        self._create_tournament('Spring Vault Tour', owner=self.user)
+        self._create_tournament('Spring Sealed', owner=self.user, is_closed=True)
+        self._create_tournament('Autumn Archon', owner=self.user)
+        url = reverse('tourney:tourney-admin-list')
+
+        search_response = self.client.get(url, {'q': 'spring'})
+        combined_response = self.client.get(url, {'q': 'spring', 'status': 'closed'})
+        no_match_response = self.client.get(url, {'q': 'winter'})
+
+        self.assertCountEqual(
+            self._names(search_response.context['tournaments']), ['Spring Vault Tour', 'Spring Sealed'])
+        self.assertEqual(self._names(combined_response.context['tournaments']), ['Spring Sealed'])
+        self.assertContains(no_match_response, 'No tournaments match these filters.')
+        self.assertContains(search_response, 'Clear filters')
+
+    def test_full_list_pages_and_keeps_filters_in_page_links(self):
+        for number in range(25):
+            self._create_tournament(f'Spring {number}', owner=self.user)
+        url = reverse('tourney:tourney-admin-list')
+
+        first_page = self.client.get(url, {'q': 'spring'})
+        second_page = self.client.get(url, {'q': 'spring', 'page': 2})
+
+        self.assertEqual(len(first_page.context['tournaments']), 20)
+        self.assertEqual(len(second_page.context['tournaments']), 5)
+        self.assertContains(first_page, '?page=2&amp;q=spring')
+
+    def test_full_lists_require_login(self):
+        self.client.logout()
+
+        for url_name in ('tourney:tourney-playing-list', 'tourney:tourney-admin-list'):
+            self.assertEqual(self.client.get(reverse(url_name)).status_code, 302)
