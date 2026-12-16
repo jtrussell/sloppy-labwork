@@ -79,7 +79,7 @@
   <p class="ts-builder__add-label">Add a step</p>
   <div class="ts-builder__add">
     {% for action in step_actions %}
-    <button type="submit" name="builder_action" value="add:{{ action.value }}" class="button">+ {{ action.label }}</button>
+    <button type="submit" name="builder_action" value="add:{{ action.value }}" class="button">{{ action.label }}</button>
     {% endfor %}
   </div>
   {% endif %}
