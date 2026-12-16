@@ -96,10 +96,15 @@
   <div class="note note--danger" role="alert"><ul class="note__list">{% for error in action_errors %}<li>{{ error }}</li>{% endfor %}</ul></div>
   {% endif %}
 
-  {% if view.last_reveal and view.last_reveal.action != 'submit' and not view.is_finished or view.last_reveal.action == 'ban_matchup' %}
+  {% if view.last_reveal and view.last_reveal.action != 'submit' and not view.is_finished or view.last_reveal.action == 'ban_matchup' or view.last_reveal.is_sample %}
   <div class="ts-reveal" data-reveal-order="{{ view.last_reveal.order }}" aria-live="polite">
     <p class="ts-reveal__title">{{ view.last_reveal.reveal_title }}</p>
     <div class="ts-reveal__cards">
+      {% if view.last_reveal.is_sample %}
+      <div class="ts-reveal__card">
+        <span class="ts-reveal__what">{{ view.last_reveal.detail }}</span>
+      </div>
+      {% endif %}
       {% for seat in view.last_reveal.seat_picks %}
       <div class="ts-reveal__card">
         <span class="ts-reveal__who">{{ seat.name }}{% if view.last_reveal.verb %} {{ view.last_reveal.verb }}{% endif %}</span>
@@ -252,12 +257,14 @@
           {% if entry.action == 'submit' %}
           <p class="ts-history__detail">Both lineups are in.</p>
           {% elif entry.is_play %}
-          <p class="ts-history__detail{% if entry.is_banned %} ts-history__detail--banned{% endif %}">{% for seat in entry.seat_picks %}{{ seat.decks|join:", "|default:"no deck" }} <span class="text-muted">({{ seat.name }})</span>{% if not forloop.last %} <span class="text-muted">vs</span> {% endif %}{% endfor %}</p>
+          <p class="ts-history__detail{% if entry.is_banned or entry.is_undrawn %} ts-history__detail--banned{% endif %}">{% for seat in entry.seat_picks %}{{ seat.decks|join:", "|default:"no deck" }} <span class="text-muted">({{ seat.name }})</span>{% if not forloop.last %} <span class="text-muted">vs</span> {% endif %}{% endfor %}</p>
           <p class="ts-history__result">
             {% if entry.is_awaiting_ban %}
             <span class="text-muted">Not played yet</span>
             {% elif entry.is_banned %}
             <span class="badge ts-status--banned">{% include "components/icon.html" with name='ban' %}Banned</span>
+            {% elif entry.is_undrawn %}
+            <span class="badge ts-status--banned">{% include "components/icon.html" with name='dash' %}Not drawn</span>
             {% elif entry.has_result %}
             {% include "components/icon.html" with name='check' %}<strong>{{ entry.winner_name }} won</strong>{% if entry.score_line %} · {{ entry.score_line }}{% endif %}
             {% if entry.is_result_locked and view.is_player %}<span class="text-muted"> · locked</span>{% endif %}
@@ -276,6 +283,8 @@
             {% endif %}
           </div>
           {% endif %}
+          {% elif entry.is_sample %}
+          <p class="ts-history__detail">{{ entry.detail }}</p>
           {% else %}
           <p class="ts-history__detail">{% for seat in entry.seat_picks %}{{ seat.name }} {{ entry.verb }} {{ seat.decks|join:", "|default:"nothing" }}{% if not forloop.last %} · {% endif %}{% endfor %}</p>
           {% endif %}

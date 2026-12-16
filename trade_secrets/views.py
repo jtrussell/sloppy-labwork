@@ -64,6 +64,8 @@ def home(request):
 def step_detail(step):
     if step.is_matchup_ban:
         return 'Each player bans one matchup; banned matchups are not played'
+    if step.is_sample:
+        return 'One of the remaining matchups is drawn at random; the others are not played'
     if step.is_play:
         played_deck_detail = f'Played decks eligible again: {engine.PlayedDeckRule(step.played_deck_rule).label}'
         type_label = engine.game_type_display_label(step.game_type)

@@ -4,7 +4,7 @@ from .engine import (
     GameType, game_type_display_label,
     Action, DeckStatus, Phase, PlayedDeckRule, PoolDeck, Seat, StepSpec,
     choices_for, deck_status, game_label, games_won, step_label, wave_detail, ineligible_reason, missing_result_step, unbanned_matchup_orders,
-    phase, replay, required_pick_count, results_summary_lines, seats_needing_picks,
+    phase, remaining_matchup_orders, replay, required_pick_count, results_summary_lines, seats_needing_picks,
     simulate_template_steps, validate_picks, validate_template_steps,
 )
 
@@ -47,11 +47,13 @@ class Match:
         self.pool = make_pool(host_count or submit_quantity, guest_count or host_count or submit_quantity)
         self.revealed_picks = {}
         self.winners = {}
+        self.drawn_matchups = {}
         self.revealed_count = 1
 
     @property
     def state(self):
-        return replay(self.steps, self.pool, self.revealed_count, self.revealed_picks, self.winners)
+        return replay(
+            self.steps, self.pool, self.revealed_count, self.revealed_picks, self.winners, self.drawn_matchups)
 
     @property
     def current_step(self):
@@ -62,6 +64,10 @@ class Match:
         self.revealed_picks[step.order] = {HOST: tuple(host), GUEST: tuple(guest)}
         self.revealed_count += 1
         return self
+
+    def draw(self, matchup_order):
+        self.drawn_matchups[self.current_step.order] = matchup_order
+        return self.reveal()
 
     def record_winner(self, game_order, seat):
         self.winners[game_order] = seat
@@ -689,3 +695,105 @@ class GameTypeLabelTests(SimpleTestCase):
             StepSpec(0, Action.SUBMIT, 2),
             StepSpec(1, Action.PLAY, 1, PlayedDeckRule.INELIGIBLE, GameType.OTHER)]
         self.assertEqual(validate_template_steps(steps), [])
+
+
+HEXAD_BO1_WITH_SAMPLE = HEXAD_BO1 + ('sample',)
+
+
+class SampleTests(SimpleTestCase):
+    def play_three_matchups(self, match):
+        match.reveal(host=[guest_deck(1)], guest=[host_deck(1)])
+        match.reveal(host=[host_deck(2)], guest=[guest_deck(2)])
+        match.reveal(host=[guest_deck(3)], guest=[host_deck(3)])
+        for number in (4, 5, 6):
+            match.reveal(host=[host_deck(number)], guest=[guest_deck(number)])
+        return match
+
+    def summary_lines(self, match):
+        deck_names = {deck.id: f'Deck {deck.id}' for deck in match.pool}
+        return results_summary_lines(
+            match.state, 'Hexad Bo1', 'ts_ABC123', {HOST: 'Alice', GUEST: 'Bob'}, deck_names, {}, 'url')
+
+    def test_sample_needs_no_picks_from_either_player(self):
+        match = self.play_three_matchups(Match(*HEXAD_BO1_WITH_SAMPLE))
+        match.reveal(host=[5], guest=[5])
+        self.assertEqual(match.current_step.action, Action.SAMPLE)
+        self.assertEqual(seats_needing_picks(match.state, match.current_step), [])
+
+    def test_drawn_matchup_is_the_only_one_left(self):
+        match = self.play_three_matchups(Match(*HEXAD_BO1_WITH_SAMPLE))
+        match.reveal(host=[5], guest=[5])
+        match.draw(6)
+        self.assertEqual(match.state.undrawn_matchup_orders, {4})
+        self.assertEqual(remaining_matchup_orders(match.state), [6])
+        self.assertEqual(phase(match.state, has_guest=True), Phase.COMPLETE)
+
+    def test_drawing_the_only_remaining_matchup_leaves_nothing_undrawn(self):
+        match = self.play_three_matchups(Match(*HEXAD_BO1_WITH_SAMPLE))
+        match.reveal(host=[4], guest=[6])
+        match.draw(5)
+        self.assertEqual(match.state.undrawn_matchup_orders, set())
+        self.assertTrue(match.state.history[-1].was_only_candidate)
+
+    def test_a_banned_matchup_cannot_be_drawn(self):
+        match = self.play_three_matchups(Match(*HEXAD_BO1_WITH_SAMPLE))
+        match.reveal(host=[5], guest=[5])
+        match.draw(5)
+        self.assertIsNone(match.state.history[-1].drawn_matchup_order)
+        self.assertEqual(match.state.undrawn_matchup_orders, set())
+
+    def test_undrawn_matchups_do_not_count_as_games_won(self):
+        match = self.play_three_matchups(Match(*HEXAD_BO1_WITH_SAMPLE))
+        match.record_winner(4, HOST).record_winner(6, GUEST)
+        match.reveal(host=[5], guest=[5])
+        match.draw(6)
+        self.assertEqual(games_won(match.state), {HOST: 0, GUEST: 1})
+
+    def test_play_steps_before_a_sample_are_matchups(self):
+        steps = make_steps('submit:6', 'play', 'play', 'sample', 'play')
+        self.assertEqual(game_label(steps, steps[1]), 'Matchup 1')
+        self.assertEqual(game_label(steps, steps[4]), 'Game 3')
+        self.assertEqual(step_label(steps, steps[3]), 'Sample')
+
+    def test_summary_says_what_was_drawn(self):
+        match = self.play_three_matchups(Match(*HEXAD_BO1_WITH_SAMPLE))
+        match.reveal(host=[5], guest=[5])
+        match.draw(6)
+        lines = self.summary_lines(match)
+        self.assertIn('Sample: Matchup 3 was drawn at random', lines)
+        self.assertIn('Matchup 1 (Archon): Deck 4 (Alice) vs Deck 104 (Bob) - not drawn', lines)
+        self.assertIn('Matchup 2 (Archon): Deck 5 (Alice) vs Deck 105 (Bob) - banned', lines)
+
+    def test_summary_says_when_only_one_matchup_was_left(self):
+        match = self.play_three_matchups(Match(*HEXAD_BO1_WITH_SAMPLE))
+        match.reveal(host=[4], guest=[6])
+        match.draw(5)
+        self.assertIn('Sample: Matchup 2 was the only matchup left', self.summary_lines(match))
+
+
+class SampleValidationTests(SimpleTestCase):
+    def test_hexad_bo1_with_sample_is_valid(self):
+        self.assertEqual(validate_template_steps(make_steps(*HEXAD_BO1_WITH_SAMPLE)), [])
+
+    def test_sample_does_not_need_a_matchup_ban(self):
+        self.assertEqual(validate_template_steps(make_steps('submit:3', 'play', 'play', 'sample')), [])
+
+    def test_sample_needs_an_earlier_matchup(self):
+        self.assertEqual(
+            validate_template_steps(make_steps('submit:3', 'sample')),
+            ['Step 2 (Sample): needs at least one earlier matchup to draw from.'])
+
+    def test_rejected_after_only_losing_decks(self):
+        errors = validate_template_steps(make_steps('submit:6', 'play:losing_only', 'play', 'sample'))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('Only losing decks', errors[0])
+
+    def test_sample_quantity_is_always_one(self):
+        self.assertTrue(validate_template_steps(
+            [StepSpec(0, 'submit', 3), StepSpec(1, 'play'), StepSpec(2, 'play'), StepSpec(3, 'sample', 2)]))
+
+    def test_trace_leaves_one_matchup_after_a_sample(self):
+        traces = simulate_template_steps(make_steps(*HEXAD_BO1_WITH_SAMPLE))
+        self.assertEqual([trace.fewest_matchups for trace in traces], [0, 0, 0, 0, 1, 2, 3, 1, 1])
+        traces = simulate_template_steps(make_steps('submit:3', 'play', 'play', 'sample'))
+        self.assertEqual(traces[-1].fewest_matchups, 1)
