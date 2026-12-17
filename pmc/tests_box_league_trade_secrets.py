@@ -7,7 +7,8 @@ from django.core.exceptions import PermissionDenied
 from django.test import override_settings
 from django.urls import reverse
 
-from decks.models import Deck
+from decks.models import Deck, House, Set
+from lineups.models import Lineup, LineupVersion, LineupVersionDeck
 from trade_secrets.engine import Seat
 from trade_secrets.models import SessionTemplate
 
@@ -342,6 +343,88 @@ class BoxLeagueTradeSecretsViewTests(BoxLeagueTradeSecretsTestBase):
         decks_page = self.client.get(self.league_url('pmc-pg-box-league-decks'))
         self.assertContains(decks_page, 'Current Deck 1')
         self.assertContains(decks_page, 'Next Deck 1')
+
+    def make_saved_lineup_version(self, owner, lineup_name, version_name, deck_ids):
+        lineup = Lineup.objects.filter(owner=owner, name=lineup_name).first() or Lineup.objects.create(
+            owner=owner, name=lineup_name)
+        version = LineupVersion.objects.create(
+            lineup=lineup, name=version_name, sort_order=lineup.versions.count())
+        LineupVersionDeck.objects.bulk_create([
+            LineupVersionDeck(version=version, deck_id=deck_id, sort_order=position)
+            for position, deck_id in enumerate(deck_ids)
+        ])
+        return version
+
+    def submit_saved_version(self, panel, version):
+        return self.client.post(self.league_url('pmc-pg-box-league-decks'), {
+            'panel': panel, 'source': 'lineup', 'lineup': version.lineup_id, 'version': version.pk})
+
+    def test_player_submits_an_older_version_of_a_saved_lineup(self):
+        self.require_lineups()
+        player = self.player(1)
+        older_decks = self.make_lineup('Older')
+        older_version = self.make_saved_lineup_version(player.user, 'Triad', 'First draft', older_decks.deck_ids)
+        self.make_saved_lineup_version(player.user, 'Triad', 'Second draft', self.make_lineup('Newer').deck_ids)
+        self.client.force_login(player.user)
+
+        decks_page = self.client.get(self.league_url('pmc-pg-box-league-decks'))
+        self.assertContains(decks_page, 'First draft')
+        self.assertContains(decks_page, 'Second draft (latest)')
+
+        with mock.patch('trade_secrets.forms.ensure_decks_hydrated', return_value=[]):
+            self.submit_saved_version('next', older_version)
+        self.assertEqual(self.next_deck_ids(player), older_decks.deck_ids)
+        self.assertEqual(
+            self.league.get_roster_entry(player).next_lineup_decks.first().source_version, older_version)
+
+    def test_player_cannot_submit_another_players_saved_lineup(self):
+        self.require_lineups()
+        other_version = self.make_saved_lineup_version(
+            self.player(2).user, 'Theirs', 'Only', self.make_lineup('Theirs').deck_ids)
+        self.client.force_login(self.player(1).user)
+        self.submit_saved_version('next', other_version)
+        self.assertEqual(self.next_deck_ids(self.player(1)), ())
+
+    def test_version_choices_flag_versions_with_the_wrong_deck_count(self):
+        player = self.player(1)
+        short_version = self.make_saved_lineup_version(
+            player.user, 'Triad', 'Too short', self.make_lineup('Short').deck_ids[:2])
+        self.client.force_login(player.user)
+        response = self.client.get(
+            reverse('pmc-saved-lineup-versions'), {'lineup': short_version.lineup_id, 'count': TRIAD_DECK_COUNT})
+        self.assertContains(response, 'Too short (latest) · 2 decks (needs 3)')
+        self.assertContains(response, 'disabled')
+
+    def test_version_choices_and_preview_are_limited_to_the_owner(self):
+        other_version = self.make_saved_lineup_version(
+            self.player(2).user, 'Theirs', 'Only', self.make_lineup('Theirs').deck_ids)
+        self.client.force_login(self.player(1).user)
+        versions = self.client.get(
+            reverse('pmc-saved-lineup-versions'), {'lineup': other_version.lineup_id, 'count': TRIAD_DECK_COUNT})
+        self.assertContains(versions, 'No versions yet')
+        preview = self.client.get(reverse('pmc-saved-lineup-preview'), {'version': other_version.pk})
+        self.assertNotContains(preview, 'Theirs Deck 1')
+
+        self.client.force_login(self.player(2).user)
+        preview = self.client.get(reverse('pmc-saved-lineup-preview'), {'version': other_version.pk})
+        self.assertContains(preview, 'Theirs Deck 1')
+
+    def test_decks_page_shows_each_decks_set_and_houses(self):
+        self.require_lineups()
+        lineup = self.make_lineup('Detailed')
+        houses = [
+            House.objects.create(name=name, src=f'https://example.com/{name}.png')
+            for name in ('Brobnar', 'Logos', 'Untamed')]
+        deck_set = Set.objects.create(
+            id=341, name='Call of the Archons', short_name='CotA', src='https://example.com/cota.png')
+        Deck.objects.filter(id__in=lineup.deck_ids).update(
+            set=deck_set, house_1=houses[0], house_2=houses[1], house_3=houses[2])
+        self.league.submit_next_lineup(self.player(1), lineup)
+        self.client.force_login(self.player(1).user)
+        decks_page = self.client.get(self.league_url('pmc-pg-box-league-decks'))
+        self.assertContains(decks_page, 'CotA', count=TRIAD_DECK_COUNT)
+        self.assertContains(decks_page, 'alt="Brobnar"', count=TRIAD_DECK_COUNT)
+        self.assertContains(decks_page, 'alt="Untamed"', count=TRIAD_DECK_COUNT)
 
     def test_starting_a_match_without_decks_sends_the_player_to_submit_them(self):
         self.require_lineups()

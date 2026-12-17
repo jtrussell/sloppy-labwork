@@ -1,0 +1,22 @@
+<div class="deck-item{% if compact %} deck-item--compact{% endif %}">
+  {% if deck.set %}
+    <span class="set-icon deck-item__set" role="img" aria-label="{{ deck.set.name }}" style="background-image: url('{{ deck.set.src }}');"></span>
+  {% else %}
+    <span class="set-icon set-icon--empty deck-item__set" aria-hidden="true"></span>
+  {% endif %}
+  <div class="deck-item__body">
+    <span class="deck-item__name">{{ deck.name|default:deck.id }}</span>
+    <ul class="meta">
+      {% if deck.set %}<li>{{ deck.set.short_name }}</li>{% endif %}
+      <li><a href="{{ deck.get_mv_url }}" target="_blank" rel="noopener" aria-label="Master Vault">MV</a></li>
+      <li><a href="{{ deck.get_dok_url }}" target="_blank" rel="noopener" aria-label="Decks of KeyForge">DoK</a></li>
+    </ul>
+    {% if deck.house_1 %}
+      <ul class="deck-item__houses">
+        <li><img class="deck-item__house" src="{{ deck.house_1.src }}" alt="{{ deck.house_1.name }}" loading="lazy"></li>
+        {% if deck.house_2 %}<li><img class="deck-item__house" src="{{ deck.house_2.src }}" alt="{{ deck.house_2.name }}" loading="lazy"></li>{% endif %}
+        {% if deck.house_3 %}<li><img class="deck-item__house" src="{{ deck.house_3.src }}" alt="{{ deck.house_3.name }}" loading="lazy"></li>{% endif %}
+      </ul>
+    {% endif %}
+  </div>
+</div>

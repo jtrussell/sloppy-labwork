@@ -1,4 +1,5 @@
 {% extends "pmc/_base.html" %}
+{% load static %}
 
 {% block staff_strip %}{% include 'pmc/_staff-strip.html' %}{% endblock %}
 
@@ -9,7 +10,7 @@
     <h1>New Box League</h1>
   {% endif %}
 
-  <form method="POST" class="stack">
+  <form method="POST" class="stack"{% if league %} data-preserve-scroll{% endif %}>
     {% csrf_token %}
     <div class="card card--staff staff-only">
       <p class="staff-tag">Staff</p>
@@ -18,7 +19,7 @@
     </div>
 
     {% if tier_formset %}
-      <div class="card card--staff staff-only">
+      <div class="card card--staff staff-only stack" data-tier-names>
         <p class="staff-tag">Staff</p>
         <h2 class="card__title">Tier Names</h2>
         <p class="muted">
@@ -27,33 +28,29 @@
           tiers added later.
         </p>
         {{ tier_formset.management_form }}
-        <div class="table-wrap">
+        <div class="table-wrap" data-tier-table>
           <table class="table table--dense">
             <thead>
               <tr>
                 <th class="table__rank">Tier</th>
                 <th>Name</th>
-                <th class="table__actions">Remove</th>
+                <th class="table__actions"><span class="visually-hidden">Remove</span></th>
               </tr>
             </thead>
-            <tbody>
+            <tbody data-tier-rows>
               {% for tier_form in tier_formset %}
-                <tr>
-                  <td class="table__rank">{{ forloop.counter }}</td>
-                  <td>
-                    <label class="visually-hidden" for="{{ tier_form.name.id_for_label }}">Name of tier {{ forloop.counter }}</label>
-                    {{ tier_form.name }}
-                  </td>
-                  <td class="table__actions">
-                    <label class="visually-hidden" for="{{ tier_form.DELETE.id_for_label }}">Remove tier {{ forloop.counter }}</label>
-                    {{ tier_form.DELETE }}
-                  </td>
-                </tr>
+                {% include 'pmc/_box-league-tier-row.html' with tier_form=tier_form tier_number=forloop.counter %}
               {% endfor %}
             </tbody>
           </table>
         </div>
-        <p class="muted text-sm">Save to add another tier name.</p>
+        <template data-tier-row-template>
+          {% include 'pmc/_box-league-tier-row.html' with tier_form=tier_formset.empty_form tier_number='' %}
+        </template>
+        <div class="card__actions">
+          <button class="btn btn--staff" type="button" data-tier-add>Add Tier</button>
+        </div>
+        <p class="muted text-sm">Tier names are saved with the rest of the settings.</p>
       </div>
     {% endif %}
 
@@ -64,4 +61,10 @@
       <button class="btn btn--staff btn--solid" type="submit">Save</button>
     </div>
   </form>
+{% endblock %}
+
+{% block extra_body %}
+  {% if tier_formset %}
+    <script src="{% static 'pmc/scripts/tier-names.js' %}"></script>
+  {% endif %}
 {% endblock %}

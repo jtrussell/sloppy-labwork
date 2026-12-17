@@ -609,7 +609,7 @@ class BaseBoxLeagueTierNameFormSet(forms.BaseFormSet):
 
 
 BoxLeagueTierNameFormSet = forms.formset_factory(
-    BoxLeagueTierNameForm, formset=BaseBoxLeagueTierNameFormSet, extra=1, can_delete=True)
+    BoxLeagueTierNameForm, formset=BaseBoxLeagueTierNameFormSet, extra=0, can_delete=True)
 
 
 class BoxAddForm(forms.Form):

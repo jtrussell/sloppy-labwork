@@ -45,3 +45,9 @@
 .list__body > .chip {
   align-self: flex-start;
 }
+
+.deck-source:has(input[name="source"][value="lineup"]:checked) .deck-source__panel--links,
+.deck-source:has(input[name="source"][value="links"]:checked) .deck-source__panel--lineup,
+.deck-source__preview:empty {
+  display: none;
+}

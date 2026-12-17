@@ -1240,10 +1240,39 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
             'tiers-2-DELETE': 'on',
             'tiers-3-name': '',
         })
-        self.assertRedirects(response, self.league_url('pmc-pg-box-league-manage'))
+        self.assertRedirects(response, self.league_url('pmc-pg-box-league-edit'))
         self.assertEqual(
             [(tier.level, tier.name) for tier in self.league.get_tiers()],
             [(1, 'Champions'), (2, 'Challengers')])
+
+    def test_settings_page_adds_and_removes_tier_names_without_saving_between(self):
+        self.client.force_login(self.organizer.user)
+        settings_page = self.client.get(self.league_url('pmc-pg-box-league-edit'))
+        self.assertContains(settings_page, 'data-tier-add')
+        self.assertContains(settings_page, 'data-tier-remove', count=4)
+        self.assertContains(settings_page, 'tiers-__prefix__-name')
+        self.assertEqual(settings_page.context['tier_formset'].total_form_count(), 3)
+
+    def test_edit_league_adds_several_tiers_in_one_save(self):
+        self.client.force_login(self.organizer.user)
+        self.client.post(self.league_url('pmc-pg-box-league-edit'), {
+            'name': 'Winter League',
+            'layout': 'linear',
+            'target_box_size': 3,
+            'promotion_count': 1,
+            'relegation_count': 1,
+            'session_length_months': 1,
+            'tiers-TOTAL_FORMS': 5,
+            'tiers-INITIAL_FORMS': 3,
+            'tiers-0-name': 'Gold',
+            'tiers-1-name': 'Silver',
+            'tiers-2-name': 'Bronze',
+            'tiers-3-name': 'Iron',
+            'tiers-4-name': 'Tin',
+        })
+        self.assertEqual(
+            [tier.name for tier in self.league.get_tiers()],
+            ['Gold', 'Silver', 'Bronze', 'Iron', 'Tin'])
 
     def test_start_session_view_suggests_dates_and_starts(self):
         self.league.plan_next_session()

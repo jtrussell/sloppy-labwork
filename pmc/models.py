@@ -3879,7 +3879,8 @@ class BoxLeagueSession(models.Model):
         if required_deck_count is None:
             return {}
         assignments = self.assignments.prefetch_related(
-            'lineup_decks__deck__set', 'lineup_decks__source_version')
+            'lineup_decks__deck__set', 'lineup_decks__deck__house_1', 'lineup_decks__deck__house_2',
+            'lineup_decks__deck__house_3', 'lineup_decks__source_version')
         if member_ids is not None:
             assignments = assignments.filter(member_id__in=member_ids)
         lineup_decks_by_member_id = {

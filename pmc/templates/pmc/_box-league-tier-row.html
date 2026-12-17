@@ -1,0 +1,14 @@
+<tr data-tier-row>
+  <td class="table__rank" data-tier-number>{{ tier_number }}</td>
+  <td>
+    <label class="visually-hidden" for="{{ tier_form.name.id_for_label }}">Name of tier <span data-tier-number>{{ tier_number }}</span></label>
+    {{ tier_form.name }}
+  </td>
+  <td class="table__actions">
+    <span hidden>{{ tier_form.DELETE }}</span>
+    <button class="icon-button icon-button--danger" type="button" data-tier-remove>
+      {% include 'pmc/_icon.html' with name='trash' %}
+      <span class="visually-hidden">Remove tier <span data-tier-number>{{ tier_number }}</span></span>
+    </button>
+  </td>
+</tr>

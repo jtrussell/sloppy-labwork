@@ -64,6 +64,8 @@ urlpatterns = [
          views.withdraw_ladder_challenge, name='pmc-pg-ladder-challenge-withdraw'),
     path('pg/<slug:slug>/ladders/<int:ladder_id>/challenges/<int:challenge_id>/void/',
          views.void_ladder_challenge, name='pmc-pg-ladder-challenge-void'),
+    path('saved-lineups/versions/', views.saved_lineup_versions, name='pmc-saved-lineup-versions'),
+    path('saved-lineups/preview/', views.saved_lineup_preview, name='pmc-saved-lineup-preview'),
     path('pg/<slug:slug>/play/', views.playgroup_play, name='pmc-pg-play'),
     path('pg/<slug:slug>/box-leagues/', views.playgroup_box_leagues, name='pmc-pg-box-leagues'),
     path('pg/<slug:slug>/box-leagues/new/', views.create_playgroup_box_league, name='pmc-pg-box-league-new'),

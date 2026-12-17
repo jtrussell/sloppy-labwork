@@ -89,7 +89,7 @@ In `pmc/templates/pmc/`: `_form-fields.html` and `_field.html` (replace
 `form.as_p`), `_pagination.html`, `_empty.html`, `_icon.html` (sprite in
 `_icon-sprite.html`), `_dialog-header.html`, `_dialog-host.html`,
 `_dialog-confirm.html`, `_messages.html` / `_message.html`, `_staff-strip.html`,
-`_nav.html`.
+`_nav.html`, `_deck-item.html` (a deck with its set, links and houses).
 
 ### JavaScript
 

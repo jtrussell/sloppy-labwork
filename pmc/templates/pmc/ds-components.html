@@ -194,6 +194,46 @@
 </nav>
   {% end_kc_example %}
 
+  <p class="muted">Radio inputs inside labels for a choice submitted with a form. Hide the input with <code>.visually-hidden</code>; the checked option is highlighted.</p>
+  {% kc_example themed %}
+<div class="segmented" role="radiogroup" aria-label="Example choice">
+  <label class="segmented__option"><input class="visually-hidden" type="radio" name="ds-source" value="links" checked>Paste links</label>
+  <label class="segmented__option"><input class="visually-hidden" type="radio" name="ds-source" value="lineup">My lineups</label>
+</div>
+  {% end_kc_example %}
+
+  <h2>Deck item</h2>
+  <p class="muted">A deck with its set, links and houses. Use the <code>pmc/_deck-item.html</code> include with <code>deck</code>; it adds the house icons when the deck has them. Pass <code>compact=True</code> inside a <code>.deck-list</code>.</p>
+  {% kc_example themed %}
+<ul class="deck-list">
+  <li>
+    <div class="deck-item deck-item--compact">
+      <span class="set-icon deck-item__set" role="img" aria-label="Call of the Archons"></span>
+      <div class="deck-item__body">
+        <span class="deck-item__name">Miss "Onyx" Censorius</span>
+        <ul class="meta">
+          <li>CotA</li>
+          <li><a href="#">MV</a></li>
+          <li><a href="#">DoK</a></li>
+        </ul>
+      </div>
+    </div>
+  </li>
+  <li>
+    <div class="deck-item deck-item--compact">
+      <span class="set-icon set-icon--empty deck-item__set" aria-hidden="true"></span>
+      <div class="deck-item__body">
+        <span class="deck-item__name">The Deck That Has Not Been Fetched Yet</span>
+        <ul class="meta">
+          <li><a href="#">MV</a></li>
+          <li><a href="#">DoK</a></li>
+        </ul>
+      </div>
+    </div>
+  </li>
+</ul>
+  {% end_kc_example %}
+
   <h2>Action menu</h2>
   <p class="muted">For three or more actions, or actions beside a title that can grow. Needs <code>data-menu</code>.</p>
   {% kc_example %}

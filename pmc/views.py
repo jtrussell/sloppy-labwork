@@ -26,7 +26,7 @@ from django.utils.html import format_html
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django_htmx.http import reswap, retarget
 from pmc.context_processors import playgroup
@@ -66,7 +66,9 @@ from .models import Ladder, LadderChallenge, LadderRuleViolation
 from .models import Feature
 from .models import Box, BoxLeague, BoxLeagueSession, BoxLeagueRuleViolation, BoxMatch
 from .models import BoxLineup, BoxLineupMissing
-from trade_secrets.deck_sources import build_deck_source_context, build_deck_source_form
+from lineups.models import Lineup, LineupVersion
+from trade_secrets.deck_sources import (
+    build_deck_source_context, build_deck_source_form, versions_with_deck_counts)
 
 LADDERS_NON_MEMBER_MESSAGE = _('Ladders are only available to playgroup members.')
 LADDER_RESULTS_PAGE_SIZE = 25
@@ -998,7 +1000,7 @@ def edit_playgroup_box_league(request, slug, league_id):
         form.save()
         league.rename_tiers(tier_formset.get_tier_names())
         messages.success(request, _('Box league settings saved.'))
-        return HttpResponseRedirect(box_league_url(league, 'pmc-pg-box-league-manage'))
+        return HttpResponseRedirect(box_league_url(league, 'pmc-pg-box-league-edit'))
     return render(request, 'pmc/pg-box-league-form.html', {
         'form': form,
         'tier_formset': tier_formset,
@@ -1703,6 +1705,42 @@ def open_box_match_session(request, slug, league_id, box_match_id):
     return redirect_to(request, trade_secrets_session_url(request, trade_secrets_session))
 
 
+DECK_DETAIL_RELATIONS = ('set', 'house_1', 'house_2', 'house_3')
+
+
+def with_deck_details(deck_links):
+    return deck_links.select_related(*(f'deck__{relation}' for relation in DECK_DETAIL_RELATIONS))
+
+
+def parse_id_or_none(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@login_required
+@require_GET
+def saved_lineup_versions(request):
+    lineup = Lineup.objects.filter(
+        owner=request.user, pk=parse_id_or_none(request.GET.get('lineup'))).first()
+    return render(request, 'pmc/_lineup-version-select.html', {
+        'versions': versions_with_deck_counts(lineup),
+        'required_count': parse_id_or_none(request.GET.get('count')),
+    })
+
+
+@login_required
+@require_GET
+def saved_lineup_preview(request):
+    version = LineupVersion.objects.filter(
+        lineup__owner=request.user, pk=parse_id_or_none(request.GET.get('version'))).first()
+    version_decks = with_deck_details(version.version_decks) if version else []
+    return render(request, 'pmc/_lineup-preview.html', {
+        'decks': [version_deck.deck for version_deck in version_decks],
+    })
+
+
 def build_box_lineup_panels(league, viewer_member):
     panels = []
     active_assignment = find_active_box_assignment(league, viewer_member)
@@ -1713,7 +1751,7 @@ def build_box_lineup_panels(league, viewer_member):
                 key=BOX_LINEUP_CURRENT,
                 title=_('Session %(number)s') % {'number': active_assignment.session.number},
                 description=_('The decks you play in this session. They lock when your first Trade Secrets match starts.'),
-                decks=[lineup_deck.deck for lineup_deck in active_assignment.lineup_decks.select_related('deck')],
+                decks=[lineup_deck.deck for lineup_deck in with_deck_details(active_assignment.lineup_decks)],
                 required_deck_count=session_deck_count,
                 is_locked=active_assignment.is_lineup_locked(),
                 submit_label=_('Save Decks'),
@@ -1725,7 +1763,7 @@ def build_box_lineup_panels(league, viewer_member):
             key=BOX_LINEUP_NEXT,
             title=_('Next Session'),
             description=_('Submitting decks confirms your spot in the next session. You can change them until it starts.'),
-            decks=[lineup_deck.deck for lineup_deck in roster_entry.next_lineup_decks.select_related('deck')],
+            decks=[lineup_deck.deck for lineup_deck in with_deck_details(roster_entry.next_lineup_decks)],
             required_deck_count=league_deck_count,
             is_locked=False,
             submit_label=_('Save Decks'),
