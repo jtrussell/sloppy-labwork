@@ -1,4 +1,3 @@
-from .base import PairingStrategy
 from .round_robin_scheduled import PlannedMatch, RoundRobinScheduledPairingStrategy
 
 
@@ -20,7 +19,7 @@ class RoundRobinSingleRoundPairingStrategy(RoundRobinScheduledPairingStrategy):
         ])
 
     def can_create_new_round(self, stage):
-        return PairingStrategy.can_create_new_round(self, stage)
+        return True
 
     def plan_missing_matches(self, stage):
         latest_round = stage.get_current_round()

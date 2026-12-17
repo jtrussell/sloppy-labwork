@@ -4433,14 +4433,25 @@ class RoundRobinSingleRoundTestCase(PodTestMixin, TestCase):
         self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=10 + 6)
         self._assert_no_cross_pod_matches(self.stage)
 
-    def test_new_round_is_offered_once_the_current_round_is_complete(self):
+    def test_new_round_is_offered_while_the_current_round_has_unsettled_matches(self):
         self._start_stage(4)
         strategy = self.stage.get_pairing_strategy()
 
-        self.assertFalse(strategy.can_create_new_round(self.stage))
-        self._resolve_round_with_player_one_wins(self.only_round)
-        self.assertTrue(self.only_round.is_complete())
+        self.assertFalse(self.only_round.is_complete())
         self.assertTrue(strategy.can_create_new_round(self.stage))
+        self._resolve_round_with_player_one_wins(self.only_round)
+        self.assertTrue(strategy.can_create_new_round(self.stage))
+
+    def test_creating_a_round_with_unsettled_matches_keeps_them_pending(self):
+        self._start_stage(4)
+
+        response = self.client.post(reverse('tourney:tourney-create-round', args=[self.tournament.code]))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.stage.rounds.count(), 2)
+        self.assertEqual(self.only_round.matches.count(), 6)
+        self.assertEqual(self.stage.get_current_round().matches.count(), 6)
+        self.assertFalse(MatchResult.objects.filter(match__round__stage=self.stage).exists())
 
     def test_creating_a_round_adds_another_full_round_robin(self):
         self._start_stage(5)
