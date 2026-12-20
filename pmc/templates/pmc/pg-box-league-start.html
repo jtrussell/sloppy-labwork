@@ -9,8 +9,9 @@
   <div class="card card--staff staff-only">
     <p class="staff-tag">Staff</p>
     <p>
-      Starting creates every match in each box using the proposal exactly as shown.
-      The current session will be completed and its results locked.
+      Starting creates every match in each box using the preview exactly as shown, and players can see their new boxes.
+      The current session will be completed and its results locked.{% if leaving_members %}
+      Leaving the league now: {{ leaving_members|join:", " }}.{% endif %}
     </p>
     <form method="POST" class="stack">
       {% csrf_token %}

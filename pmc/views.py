@@ -942,8 +942,10 @@ def playgroup_box_league_detail(request, slug, league_id):
 @is_pg_member_or_redirect_to_playgroup(BOX_LEAGUES_NON_MEMBER_MESSAGE)
 def playgroup_box_league_session(request, slug, league_id, number):
     league = get_box_league_or_404(slug, league_id)
-    return render_box_league_session(
-        request, league, get_box_league_session_or_404(league, number))
+    session = get_box_league_session_or_404(league, number)
+    if session.is_proposed() and not league.is_organizer(request.user):
+        raise Http404
+    return render_box_league_session(request, league, session)
 
 
 def find_viewer_box_standing(viewer_summary, viewer_member):
@@ -959,12 +961,15 @@ def render_box_league_session(request, league, session):
     box_summaries = session.get_box_summaries(viewer_member) if session else []
     assigned_member_ids = {
         standing.member.pk for summary in box_summaries for standing in summary.standings}
-    confirmed_member_ids = session.get_confirmed_member_ids() if session and session.is_proposed() else set()
+    roster_entries = list(league.roster.select_related('member__user'))
     waiting_members = [
         roster_entry.member
-        for roster_entry in league.roster.select_related('member__user')
-        if roster_entry.member_id not in assigned_member_ids
+        for roster_entry in roster_entries
+        if roster_entry.member_id not in assigned_member_ids and not roster_entry.is_leaving_after_session
     ]
+    viewer_roster_entry = next(
+        (roster_entry for roster_entry in roster_entries
+         if viewer_member is not None and roster_entry.member_id == viewer_member.pk), None)
     is_session_open = session is not None and not session.is_completed()
     viewer_is_staff = viewer_member is not None and viewer_member.is_staff
     can_organize_session = viewer_is_staff and is_session_open
@@ -974,14 +979,15 @@ def render_box_league_session(request, league, session):
         box_match for box_match in (viewer_summary.box_matches if viewer_summary else [])
         if box_match.match.involves(viewer_member) and not box_match.match.has_result()
     ]
-    is_on_roster = league.is_on_roster(viewer_member)
-    viewer_has_confirmed = viewer_member is not None and viewer_member.pk in confirmed_member_ids
-    awaiting_confirmation = session is not None and session.is_proposed() and is_on_roster and not viewer_has_confirmed
+    viewer_is_leaving = viewer_roster_entry is not None and viewer_roster_entry.is_leaving_after_session
     awaiting_results = session is not None and session.is_active() and bool(viewer_unplayed_matches)
     viewer_next_match = viewer_unplayed_matches[0] if viewer_unplayed_matches else None
-    proposal = league.get_proposed_session()
+    proposal = league.get_proposed_session() if viewer_is_staff else None
+    next_session = session.get_next_session() if session else None
+    if next_session is not None and next_session.is_proposed() and not viewer_is_staff:
+        next_session = None
     return render(request, 'pmc/pg-box-league-session.html', {
-        'next_step_is_due': awaiting_confirmation or awaiting_results,
+        'next_step_is_due': awaiting_results,
         'viewer_next_match': viewer_next_match,
         'viewer_next_opponent': viewer_next_match.match.get_opponent(viewer_member) if viewer_next_match else None,
         'viewer_games_left': len(viewer_unplayed_matches),
@@ -989,9 +995,13 @@ def render_box_league_session(request, league, session):
             (session.ends_on - timezone.localdate()).days
             if session is not None and session.is_active() and session.ends_on else None),
         'viewer_standing': find_viewer_box_standing(viewer_summary, viewer_member),
-        'viewer_has_confirmed_proposal': (
-            proposal is not None and viewer_member is not None
-            and viewer_member.pk in proposal.get_confirmed_member_ids()),
+        'viewer_is_leaving': viewer_is_leaving,
+        'viewer_can_opt_out': (
+            session is not None and session.is_active() and viewer_summary is not None and not viewer_is_leaving),
+        'leaving_members': [
+            roster_entry.member for roster_entry in roster_entries
+            if roster_entry.is_leaving_after_session
+        ] if viewer_is_staff else [],
         'proposal': proposal,
         'placed_player_count': placed_player_count,
         'suggested_box_count': league.suggested_box_count(placed_player_count),
@@ -1003,10 +1013,8 @@ def render_box_league_session(request, league, session):
         'box_summaries': box_summaries,
         'viewer_summary': viewer_summary,
         'previous_session': session.get_previous_session() if session else None,
-        'next_session': session.get_next_session() if session else None,
-        'is_on_roster': is_on_roster,
-        'confirmed_member_ids': confirmed_member_ids,
-        'viewer_has_confirmed': viewer_has_confirmed,
+        'next_session': next_session,
+        'is_on_roster': viewer_roster_entry is not None,
         'waiting_members': waiting_members,
         'is_stale_proposal': session is not None and session.is_stale_proposal(),
         'assignment_form': BoxAssignmentForm(session=session, box_summaries=box_summaries) if can_organize_session else None,
@@ -1030,6 +1038,7 @@ def manage_playgroup_box_league(request, slug, league_id):
         'sessions': league.sessions.order_by('-number'),
         'current_session': current_session,
         'proposal': league.get_proposed_session(),
+        'active_session': league.get_active_session(),
         'roster': [
             (roster_entry, box_name_by_member_id.get(roster_entry.member_id))
             for roster_entry in league.roster.select_related('member__user')
@@ -1072,13 +1081,13 @@ def leave_box_league(request, slug, league_id):
 @requires_pg_feature(Feature.Keys.BOX_LEAGUES)
 @require_POST
 @is_pg_member
-def confirm_box_league_session(request, slug, league_id):
+def opt_out_of_next_box_league_session(request, slug, league_id):
     league = get_box_league_or_404(slug, league_id)
     viewer_member = get_viewer_member_or_403(request, league.playgroup)
     return run_competition_action(
         request,
-        lambda: league.confirm(viewer_member),
-        _('Thanks! You are confirmed for the next session.'),
+        lambda: league.opt_out_of_next_session(viewer_member),
+        _('You will leave the league when the next session starts. Enjoy the rest of this one!'),
         box_league_url(league),
     )
 
@@ -1087,14 +1096,30 @@ def confirm_box_league_session(request, slug, league_id):
 @requires_pg_feature(Feature.Keys.BOX_LEAGUES)
 @require_POST
 @is_pg_member
-def sit_out_box_league_session(request, slug, league_id):
+def opt_back_in_to_box_league(request, slug, league_id):
     league = get_box_league_or_404(slug, league_id)
     viewer_member = get_viewer_member_or_403(request, league.playgroup)
     return run_competition_action(
         request,
-        lambda: league.withdraw_confirmation(viewer_member),
-        _('You will sit out the next session.'),
+        lambda: league.opt_back_in(viewer_member),
+        _('Great, you are staying in the league.'),
         box_league_url(league),
+    )
+
+
+@login_required
+@requires_pg_feature(Feature.Keys.BOX_LEAGUES)
+@require_POST
+@is_pg_staff
+def opt_box_league_member_back_in(request, slug, league_id, member_id):
+    league = get_box_league_or_404(slug, league_id)
+    member = get_object_or_404(
+        PlaygroupMember, pk=member_id, playgroup=league.playgroup)
+    return run_competition_action(
+        request,
+        lambda: league.opt_back_in(member),
+        _('%(name)s is staying in the league.') % {'name': member},
+        box_league_url(league, 'pmc-pg-box-league-manage'),
     )
 
 
@@ -1107,14 +1132,14 @@ def plan_box_league_session(request, slug, league_id):
     return run_competition_action(
         request,
         league.plan_next_session,
-        _('Next session proposed. Players can now confirm they are in.'),
+        _('Preview ready. Adjust the boxes if needed, then start the session.'),
         box_league_url(league, 'pmc-pg-box-league-proposal'),
     )
 
 
 @login_required
 @requires_pg_feature(Feature.Keys.BOX_LEAGUES)
-@is_pg_member
+@is_pg_staff
 def box_league_proposal(request, slug, league_id):
     league = get_box_league_or_404(slug, league_id)
     proposal = league.get_proposed_session()
@@ -1132,7 +1157,7 @@ def rebalance_box_league_session(request, slug, league_id):
     return run_competition_action(
         request,
         league.rebalance_proposal,
-        _('Proposal rebalanced using confirmed players.'),
+        _('Preview rebalanced from the latest standings.'),
         box_league_url(league, 'pmc-pg-box-league-proposal'),
     )
 
@@ -1199,7 +1224,7 @@ def discard_box_league_session(request, slug, league_id):
     return run_competition_action(
         request,
         league.discard_proposal,
-        _('Proposal discarded.'),
+        _('Preview discarded.'),
         box_league_url(league, 'pmc-pg-box-league-manage'),
     )
 
@@ -1211,7 +1236,7 @@ def start_box_league_session(request, slug, league_id):
     league = get_box_league_or_404(slug, league_id)
     proposal = league.get_proposed_session()
     if proposal is None:
-        messages.error(request, _('There is no proposed session.'))
+        messages.error(request, _('There is no session preview.'))
         return HttpResponseRedirect(box_league_url(league))
     today = date.today()
     form = BoxSessionStartForm(
@@ -1230,6 +1255,11 @@ def start_box_league_session(request, slug, league_id):
         'league': league,
         'proposal': proposal,
         'form': form,
+        'leaving_members': [
+            roster_entry.member
+            for roster_entry in league.roster.filter(
+                is_leaving_after_session=True).select_related('member__user')
+        ],
     })
 
 

@@ -9,11 +9,11 @@
     <div class="section-heading">
       <h2>Sessions</h2>
       {% if proposal %}
-        <a class="btn btn--staff btn--solid" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk proposal.number %}">Review Proposal</a>
+        <a class="btn btn--staff btn--solid" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk proposal.number %}">Review Preview</a>
       {% else %}
         <form method="POST" action="{% url 'pmc-pg-box-league-plan' playgroup.slug league.pk %}">
           {% csrf_token %}
-          <button class="btn btn--staff btn--solid" type="submit">Plan Next Session</button>
+          <button class="btn btn--staff btn--solid" type="submit">Preview Next Session</button>
         </form>
       {% endif %}
     </div>
@@ -31,7 +31,7 @@
           </a>
         </li>
       {% empty %}
-        <li class="muted">No sessions yet. Plan the first one to propose boxes and ask players to confirm.</li>
+        <li class="muted">No sessions yet. Preview the first one to check the boxes before it starts.</li>
       {% endfor %}
     </ul>
   {% else %}
@@ -52,11 +52,22 @@
           {% for roster_entry, box_name in roster %}
             <tr>
               <td>{{ roster_entry.member }}</td>
-              <td>{{ box_name|default:"Waiting" }}</td>
+              <td>
+                {{ box_name|default:"Waiting" }}
+                {% if roster_entry.is_leaving_after_session %}<span class="chip chip--warning">Leaving{% if active_session %} after session {{ active_session.number }}{% endif %}</span>{% endif %}
+              </td>
               <td class="table__actions">
                 <details class="action-menu" data-menu>
                   <summary class="action-menu__trigger" aria-label="Actions for {{ roster_entry.member }}">{% include 'pmc/_icon.html' with name='more' %}</summary>
                   <div class="action-menu__list">
+                    {% if roster_entry.is_leaving_after_session %}
+                      <button
+                        type="button"
+                        class="action-menu__item"
+                        hx-post="{% url 'pmc-pg-box-league-member-opt-in' playgroup.slug league.pk roster_entry.member_id %}"
+                        data-preserve-scroll
+                      >Keep in league</button>
+                    {% endif %}
                     {% if box_name %}
                       <button
                         type="button"

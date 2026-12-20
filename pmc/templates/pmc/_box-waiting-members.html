@@ -1,5 +1,5 @@
 <section class="stack">
-  <h2>Waiting for the Next Session</h2>
+  <h2>{% if session.is_proposed %}Not Placed in This Preview{% else %}Waiting for the Next Session{% endif %}</h2>
   <div class="card">
     <ul class="chip-row">
       {% for waiting_member in waiting_members %}
