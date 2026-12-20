@@ -70,6 +70,12 @@ class PairingStrategy(ABC):
         """
         return False
 
+    def supports_missing_match_completion(self):
+        return False
+
+    def lets_players_report_any_pending_match(self):
+        return False
+
     def is_elimination_style(self):
         """
         Determine if this is an elimination-style tournament.

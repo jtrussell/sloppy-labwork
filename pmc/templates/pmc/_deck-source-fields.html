@@ -1,0 +1,40 @@
+<div class="deck-source stack">
+  {% if deck_source_errors %}
+    <ul class="field__errors" role="alert">
+      {% for error in deck_source_errors %}<li>{{ error }}</li>{% endfor %}
+    </ul>
+  {% endif %}
+  {% if lineups %}
+    <div class="segmented" role="radiogroup" aria-label="Where your decks come from">
+      <label class="segmented__option"><input class="visually-hidden" type="radio" name="source" value="links"{% if deck_source != 'lineup' %} checked{% endif %}>Paste links</label>
+      <label class="segmented__option"><input class="visually-hidden" type="radio" name="source" value="lineup"{% if deck_source == 'lineup' %} checked{% endif %}>My lineups</label>
+    </div>
+  {% else %}
+    <input type="hidden" name="source" value="links">
+  {% endif %}
+  <div class="deck-source__panel deck-source__panel--links stack">
+    <div class="field">
+      <label class="field__label" for="{{ links_form.deck_links.id_for_label }}">{{ links_form.deck_links.label }}</label>
+      {{ links_form.deck_links }}
+      <div class="field__help">Master Vault or Decks of KeyForge links, one per line. Exactly {{ required_count }}.</div>
+    </div>
+  </div>
+  {% if lineups %}
+    <div class="deck-source__panel deck-source__panel--lineup stack">
+      <div class="field">
+        <label class="field__label" for="saved-lineup">Lineup</label>
+        <select name="lineup" id="saved-lineup"
+                hx-get="{% url 'pmc-saved-lineup-versions' %}?count={{ required_count }}"
+                hx-trigger="change" hx-target="#saved-lineup-version" hx-swap="outerHTML">
+          {% for lineup in lineups %}<option value="{{ lineup.pk }}"{% if lineup.pk == selected_lineup_id %} selected{% endif %}>{{ lineup.name }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="field">
+        <label class="field__label" for="saved-lineup-version">Version</label>
+        {% include 'pmc/_lineup-version-select.html' %}
+        <div class="field__help">Versions need exactly {{ required_count }} deck{{ required_count|pluralize }}.</div>
+      </div>
+      <div id="saved-lineup-preview" class="deck-source__preview stack" aria-live="polite"></div>
+    </div>
+  {% endif %}
+</div>

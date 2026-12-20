@@ -1,20 +1,53 @@
-.box-board {
-  margin-top: var(--space-6);
+.box-tier {
+  --grid-min: 22rem;
 }
 
-@media (min-width: 720px) {
-  .box-board--split {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: var(--space-6) var(--space-5);
-    align-items: start;
-  }
+.box-feed {
+  display: grid;
+  gap: var(--space-4);
+}
 
-  .box-board--split > * + * {
-    margin-top: 0;
-  }
+.box-feed > * + * {
+  margin-top: 0;
+}
 
-  .box-board__others {
-    grid-column: 1 / -1;
+.box-feed__day {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.box-feed__results {
+  flex: 1;
+  min-width: 0;
+}
+
+.box-feed__results .list__item {
+  min-height: var(--tap-min);
+}
+
+.box-board__box {
+  transition: box-shadow var(--transition-quick);
+}
+
+.box-board__box--drop-target {
+  outline: 2px dashed var(--color-primary);
+  outline-offset: 2px;
+  box-shadow: var(--glow-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .box-board__box {
+    transition: none;
   }
+}
+
+.list__body > .chip {
+  align-self: flex-start;
+}
+
+.deck-source:has(input[name="source"][value="lineup"]:checked) .deck-source__panel--links,
+.deck-source:has(input[name="source"][value="links"]:checked) .deck-source__panel--lineup,
+.deck-source__preview:empty {
+  display: none;
 }

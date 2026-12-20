@@ -128,7 +128,9 @@
   <span class="chip chip--warning">Due soon</span>
   <span class="chip chip--danger">Forfeit</span>
   <span class="chip chip--outline">Archon</span>
-  <span class="chip chip--primary" title="3 wins defending a spot in the last 30 days">{% include 'pmc/_icon.html' with name='shield-check' class_name='chip__icon' %}Ardent Hero</span>
+  <span class="chip chip--primary" title="3 wins defending a spot in the last 30 days">{% include 'pmc/_icon.html' with name='shield-check' class_name='chip__icon' %}<span class="chip__label">Ardent Hero</span></span>
+  <span class="chip chip--info" title="Defended against Bob 1 day ago. Can't be challenged for 2 days, or until they issue a challenge.">{% include 'pmc/_icon.html' with name='shield-half' class_name='chip__icon' %}<span class="chip__label">Shielded</span></span>
+  <span class="chip chip--outline" title="You played Bob recently. You can challenge them again in 2 days.">{% include 'pmc/_icon.html' with name='lock' class_name='chip__icon' %}<span class="chip__label">Rematch in 2 days</span></span>
 </div>
   {% end_kc_example %}
 
@@ -190,6 +192,46 @@
   <a href="#" class="segmented__option">Challenges</a>
   <a href="#" class="segmented__option">Settings</a>
 </nav>
+  {% end_kc_example %}
+
+  <p class="muted">Radio inputs inside labels for a choice submitted with a form. Hide the input with <code>.visually-hidden</code>; the checked option is highlighted.</p>
+  {% kc_example themed %}
+<div class="segmented" role="radiogroup" aria-label="Example choice">
+  <label class="segmented__option"><input class="visually-hidden" type="radio" name="ds-source" value="links" checked>Paste links</label>
+  <label class="segmented__option"><input class="visually-hidden" type="radio" name="ds-source" value="lineup">My lineups</label>
+</div>
+  {% end_kc_example %}
+
+  <h2>Deck item</h2>
+  <p class="muted">A deck with its set, links and houses. Use the <code>pmc/_deck-item.html</code> include with <code>deck</code>; it adds the house icons when the deck has them. Pass <code>compact=True</code> inside a <code>.deck-list</code>.</p>
+  {% kc_example themed %}
+<ul class="deck-list">
+  <li>
+    <div class="deck-item deck-item--compact">
+      <span class="set-icon deck-item__set" role="img" aria-label="Call of the Archons"></span>
+      <div class="deck-item__body">
+        <span class="deck-item__name">Miss "Onyx" Censorius</span>
+        <ul class="meta">
+          <li>CotA</li>
+          <li><a href="#">MV</a></li>
+          <li><a href="#">DoK</a></li>
+        </ul>
+      </div>
+    </div>
+  </li>
+  <li>
+    <div class="deck-item deck-item--compact">
+      <span class="set-icon set-icon--empty deck-item__set" aria-hidden="true"></span>
+      <div class="deck-item__body">
+        <span class="deck-item__name">The Deck That Has Not Been Fetched Yet</span>
+        <ul class="meta">
+          <li><a href="#">MV</a></li>
+          <li><a href="#">DoK</a></li>
+        </ul>
+      </div>
+    </div>
+  </li>
+</ul>
   {% end_kc_example %}
 
   <h2>Action menu</h2>

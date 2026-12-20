@@ -1,0 +1,123 @@
+{% load humanize %}
+<div class="card card--glow next-step">
+  {% include 'pmc/_next-step-label.html' with is_due=next_step_is_due %}
+  <div class="next-step__body">
+    {% if not is_on_roster and not viewer_is_playing %}
+      <p>
+        {% if viewer_has_dropped %}
+          <strong>You've dropped from session {{ active_session.number }} and left the league.</strong> Rejoin to play in the next session.
+        {% else %}
+          <strong>Join {{ league.name }}.</strong>
+          {% if session %}New players start in the bottom tier when the next session begins.{% else %}You'll be placed in a box when the first session starts.{% endif %}
+        {% endif %}
+        {% if join_needs_lineup %}You'll submit your decks to join.{% endif %}
+      </p>
+      <div class="next-step__actions">
+        {% if join_needs_lineup %}
+          <a class="btn btn--solid" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Join League</a>
+        {% else %}
+          <form method="POST" action="{% url 'pmc-pg-box-league-join' playgroup.slug league.pk %}">
+            {% csrf_token %}
+            <button class="btn btn--solid" type="submit">Join League</button>
+          </form>
+        {% endif %}
+      </div>
+    {% else %}
+      <p>
+        {% if session.is_proposed %}
+          {% if viewer_summary %}
+            <strong>You're placed in {{ viewer_summary.name }} in the session {{ session.number }} preview.</strong> Boxes can change until the session starts.
+          {% elif is_on_roster %}
+            <strong>You're in the league.</strong> You'll be placed in a box before session {{ session.number }} starts.
+          {% else %}
+            <strong>You're not in session {{ session.number }}.</strong>
+          {% endif %}
+        {% elif session.is_active and viewer_summary and viewer_standing.is_dropped %}
+          <strong>You've dropped from session {{ session.number }}.</strong> Your remaining games were recorded as wins for your opponents.
+          {% if is_on_roster %}You'll be placed in the next session.{% endif %}
+        {% elif session.is_active and viewer_summary %}
+          {% if viewer_standing.played %}
+            <strong>You're {{ viewer_standing.rank|ordinal }} in {{ viewer_summary.name }}.</strong>
+          {% else %}
+            <strong>You're in {{ viewer_summary.name }}.</strong>
+          {% endif %}
+          {% if viewer_next_match %}
+            Next up: {{ viewer_next_opponent }}.
+            {{ viewer_games_left }} game{{ viewer_games_left|pluralize }} left to record{% if session.ends_on %} by {{ session.ends_on|date:"SHORT_DATE_FORMAT" }}{% if session_days_left > 0 %} ({{ session_days_left }} day{{ session_days_left|pluralize }} left){% elif session_days_left == 0 %} (last day){% endif %}{% endif %}.
+          {% else %}
+            All your games are recorded. Nice work!
+          {% endif %}
+        {% elif session.is_completed and viewer_summary %}
+          <strong>You finished {{ viewer_standing.rank|ordinal }} in {{ viewer_summary.name }}</strong>{% if viewer_standing.is_promoted %} and moved up{% elif viewer_standing.is_relegated %} and moved down{% endif %}.
+        {% elif session.is_completed %}
+          <strong>This session is complete.</strong>
+        {% else %}
+          <strong>You're in the league.</strong> You'll be placed in a box when the next session starts.
+        {% endif %}
+        {% if not is_on_roster %}
+          <br>
+          You've left the league, so you won't be placed in later sessions.
+        {% endif %}
+        {% if viewer_needs_session_lineup %}
+          <br>
+          Submit your decks for session {{ active_session.number }} before your first Trade Secrets match.
+        {% elif viewer_needs_next_lineup %}
+          <br>
+          Submit your decks to confirm your spot in the next session.
+        {% endif %}
+      </p>
+      <div class="next-step__actions">
+        {% if viewer_needs_session_lineup or viewer_needs_next_lineup %}
+          <a class="btn{% if viewer_needs_session_lineup or not viewer_next_match %} btn--solid{% endif %}" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Submit Decks</a>
+        {% endif %}
+        {% if viewer_next_match_uses_trade_secrets and not viewer_needs_session_lineup %}
+          <form method="POST" action="{% url 'pmc-pg-box-league-match-session' playgroup.slug league.pk viewer_next_match.pk %}">
+            {% csrf_token %}
+            <button class="btn" type="submit">{% if viewer_next_match.trade_secrets_session_id %}Resume Trade Secrets{% else %}Start Trade Secrets{% endif %}</button>
+          </form>
+        {% endif %}
+        {% if session.is_active and viewer_next_match %}
+          <a class="btn{% if not viewer_needs_session_lineup %} btn--solid{% endif %}" href="{% url 'pmc-pg-box-league-match-result' playgroup.slug league.pk viewer_next_match.pk %}">Open Match</a>
+        {% endif %}
+        {% if not is_on_roster %}
+          {% if join_needs_lineup %}
+            <a class="btn" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Stay in the League</a>
+          {% else %}
+            <form method="POST" action="{% url 'pmc-pg-box-league-join' playgroup.slug league.pk %}">
+              {% csrf_token %}
+              <button class="btn" type="submit">Stay in the League</button>
+            </form>
+          {% endif %}
+        {% endif %}
+        {% if departure_form or shows_decks_link %}
+          <details class="action-menu" data-menu>
+            <summary class="action-menu__trigger" aria-label="More league actions">{% include 'pmc/_icon.html' with name='more' %}</summary>
+            <div class="action-menu__list">
+              {% if shows_decks_link %}
+                <a class="action-menu__item" href="{% url 'pmc-pg-box-league-decks' playgroup.slug league.pk %}">Your decks</a>
+              {% endif %}
+              {% if departure_form %}
+                <button type="button" class="action-menu__item action-menu__item--danger" data-dialog-open="departure-dialog">Leave or drop out&hellip;</button>
+              {% endif %}
+            </div>
+          </details>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+</div>
+{% if departure_form %}
+  <dialog id="departure-dialog" class="dialog" aria-labelledby="departure-dialog-title">
+    <form method="POST" action="{% url 'pmc-pg-box-league-leave' playgroup.slug league.pk %}">
+      {% csrf_token %}
+      {% include 'pmc/_dialog-header.html' with title_id='departure-dialog-title' title='Leave or Drop Out' %}
+      <div class="dialog__body">
+        {% include 'pmc/_form-fields.html' with form=departure_form %}
+      </div>
+      <footer class="dialog__footer">
+        <button class="btn btn--ghost" type="button" data-dialog-close>Cancel</button>
+        <button class="btn btn--solid" type="submit">Confirm</button>
+      </footer>
+    </form>
+  </dialog>
+{% endif %}

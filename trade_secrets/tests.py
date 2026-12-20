@@ -1157,10 +1157,10 @@ class TemplateViewTests(SessionViewTestCase):
 
 
 class HexadBo1Mixin:
-    def start_hexad_bo1(self):
+    def start_hexad_bo1(self, *closing_steps):
         template = self.make_template(
             self.alice, 'submit:6', 'ban:1', 'safe:1', 'ban:1', 'play', 'play', 'play', 'ban_matchup',
-            name='Hexad Bo1')
+            *closing_steps, name='Hexad Bo1')
         session = self.start_session(template, self.alice, self.bob)
         self.submit_both(session, self.alice_decks, self.bob_decks)
         for host_deck, guest_deck in [
@@ -1826,11 +1826,11 @@ class SessionExportTests(HexadBo1Mixin, SessionViewTestCase):
 
     def test_query_count_does_not_grow_with_sessions(self):
         first_session = self.start_hexad_bo1()
-        with self.assertNumQueries(6):
+        with self.assertNumQueries(7):
             SessionExporter([first_session.template_id], [first_session], ';')
 
         sessions = [first_session, self.started_triad(), self.started_triad()]
-        with self.assertNumQueries(6):
+        with self.assertNumQueries(7):
             SessionExporter({session.template_id for session in sessions}, sessions, ';')
 
 
@@ -2055,3 +2055,121 @@ class AutomaticPickTests(SessionViewTestCase):
         self.submit_both(session, self.alice_decks[:1], self.bob_decks[:1])
         self.assertEqual(session.revealed_step_count, 2)
         self.assertEqual(build_session_view(session, self.alice).phase, Phase.AWAITING_RESULT)
+
+
+def drawing_the_last_candidate():
+    return patch('trade_secrets.models.secrets.choice', side_effect=lambda candidates: candidates[-1])
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class SampleSessionTests(HexadBo1Mixin, SessionViewTestCase):
+    def start_sampled_hexad_bo1(self, host_ban, guest_ban):
+        session = self.start_hexad_bo1('sample')
+        with drawing_the_last_candidate() as choice:
+            self.ban_matchups(session, host_ban, guest_ban)
+        self.candidates_offered = choice.call_args.args[0]
+        return session
+
+    def test_same_ban_draws_one_of_the_two_remaining_matchups(self):
+        session = self.start_sampled_hexad_bo1(5, 5)
+        self.assertEqual(self.candidates_offered, [4, 6])
+        self.assertEqual(session.revealed_step_count, 9)
+        self.assertEqual(session.matchup_samples.get().matchup.order, 6)
+        self.assertTrue(session.can_record_result(6))
+        self.assertFalse(session.can_record_result(4))
+        self.assertFalse(session.can_record_result(5))
+        with self.assertRaises(ValidationError):
+            session.record_result(self.alice, 4, HOST)
+
+    def test_separate_bans_draw_the_only_remaining_matchup(self):
+        session = self.start_sampled_hexad_bo1(4, 6)
+        self.assertEqual(self.candidates_offered, [5])
+        self.assertEqual(session.revealed_step_count, 9)
+        self.assertTrue(session.can_record_result(5))
+
+    def test_matchup_results_wait_for_the_sample(self):
+        template = self.make_template(self.alice, 'submit:3', 'play', 'play', 'sample')
+        session = self.start_session(template, self.alice, self.bob)
+        self.submit_both(session, self.alice_decks[:3], self.bob_decks[:3])
+        self.pick(session, HOST, self.alice_decks[0])
+        self.pick(session, GUEST, self.bob_decks[0])
+        self.assertFalse(session.can_record_result(1))
+        with drawing_the_last_candidate():
+            self.pick(session, HOST, self.alice_decks[1])
+            self.pick(session, GUEST, self.bob_decks[1])
+        self.assertEqual(session.revealed_step_count, 4)
+        self.assertFalse(session.can_record_result(1))
+        self.assertTrue(session.can_record_result(2))
+
+    def test_draw_survives_recording_and_resetting_a_result(self):
+        session = self.start_sampled_hexad_bo1(5, 5)
+        with patch('trade_secrets.models.secrets.choice') as choice:
+            session.record_result(self.alice, 6, HOST, 3, 1)
+            session.record_result(self.bob, 6, GUEST, 1, 3)
+            session.reset_result(6)
+        choice.assert_not_called()
+        self.assertEqual(session.revealed_step_count, 9)
+        self.assertEqual(session.matchup_samples.get().matchup.order, 6)
+
+    def test_only_the_drawn_matchup_counts_and_is_featured(self):
+        session = self.start_sampled_hexad_bo1(5, 5)
+        session.record_result(self.alice, 6, GUEST)
+        view = build_session_view(session, self.alice)
+        self.assertEqual([game.order for game in view.featured_games], [6])
+        self.assertEqual(engine.games_won(session.build_engine_state()), {HOST: 0, GUEST: 1})
+
+    def test_finished_page_shows_the_draw_to_every_viewer(self):
+        session = self.start_sampled_hexad_bo1(5, 5)
+        for user in (self.alice, self.bob, self.carol, None):
+            self.client.logout()
+            if user:
+                self.client.force_login(user)
+            response = self.client.get(self.detail_url(session))
+            self.assertContains(response, 'Matchup drawn')
+            self.assertContains(response, 'Matchup 3 was drawn at random')
+            self.assertContains(response, 'Not drawn')
+            self.assertContains(response, 'Play matchup 3 and record the result')
+
+    def test_only_remaining_matchup_is_described_as_such(self):
+        session = self.start_sampled_hexad_bo1(4, 6)
+        self.client.force_login(self.alice)
+        response = self.client.get(self.detail_url(session))
+        self.assertContains(response, 'Matchup 2 was the only matchup left')
+        self.assertNotContains(response, 'Not drawn')
+
+    def test_export_reports_the_draw(self):
+        session = self.start_sampled_hexad_bo1(5, 5)
+        session.record_result(self.alice, 6, GUEST, 1, 3)
+        exporter = SessionExporter([session.template_id], [session], ';')
+        participants = ('Player one', 'Player two')
+        headers = exporter.headers_for(session.template_id, 'TS', participants)
+        cells = exporter.cells_for(session, (HOST, GUEST), dict(zip((HOST, GUEST), participants)))
+        self.assertEqual(len(headers), len(cells))
+        self.assertEqual(len(headers), len(exporter.blank_cells_for(session.template_id)))
+        row = dict(zip(headers, cells))
+        self.assertEqual(row['TS Sample'], 'Matchup 3')
+        self.assertEqual(row['TS Matchup 1 winner'], 'Not drawn')
+        self.assertEqual(row['TS Matchup 2 winner'], 'Banned')
+        self.assertEqual(row['TS Matchup 3 winner'], 'Player two')
+
+    def test_template_page_describes_the_sample_step(self):
+        session = self.start_hexad_bo1('sample')
+        self.client.force_login(self.alice)
+        response = self.client.get(reverse('trade_secrets:template-detail', args=[session.template.code]))
+        self.assertContains(response, 'drawn at random')
+
+    def test_builder_adds_and_saves_sample(self):
+        self.client.force_login(self.alice)
+        steps = [('submit', 6, ''), ('play', 1, 'ineligible'), ('play', 1, 'ineligible')]
+        data = {'name': 'Coin flip', 'description': '', 'builder_action': 'add:sample'}
+        for index, (action, quantity, rule) in enumerate(steps):
+            data.update({f'steps-{index}-action': action, f'steps-{index}-quantity': quantity,
+                         f'steps-{index}-rule': rule})
+        response = self.htmx_post(reverse('trade_secrets:template-create'), data)
+        self.assertContains(response, 'value="sample"')
+        self.assertContains(response, 'Matchups left to play: 1')
+        data.update({'steps-3-action': 'sample', 'steps-3-quantity': 5, 'builder_action': 'save'})
+        self.htmx_post(reverse('trade_secrets:template-create'), data)
+        template = SessionTemplate.objects.get(owner=self.alice, name='Coin flip')
+        self.assertEqual(template.step_specs[-1].action, 'sample')
+        self.assertEqual(template.step_specs[-1].quantity, 1)

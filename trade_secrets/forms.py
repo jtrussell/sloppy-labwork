@@ -180,7 +180,7 @@ def parse_builder_steps(data):
     while f'steps-{index}-action' in data:
         action = data.get(f'steps-{index}-action')
         if action in Action.values:
-            quantity = 1 if action in (Action.PLAY, Action.BAN_MATCHUP) else parse_positive_integer(
+            quantity = 1 if action in (Action.PLAY, Action.BAN_MATCHUP, Action.SAMPLE) else parse_positive_integer(
                 data.get(f'steps-{index}-quantity'), 1)
             rule = data.get(f'steps-{index}-rule', PlayedDeckRule.INELIGIBLE)
             if rule not in PlayedDeckRule.values:

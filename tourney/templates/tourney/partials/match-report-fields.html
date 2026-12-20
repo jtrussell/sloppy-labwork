@@ -1,0 +1,34 @@
+{% if error_messages %}
+<div class="note note--danger" role="alert"><ul class="note__list">{% for error_message in error_messages %}<li>{{ error_message }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if not is_locked %}
+<fieldset class="report-outcome">
+  <legend class="report-outcome__legend">Who won the match? <span class="report-outcome__hint">Tap the winner</span></legend>
+  <div class="report-outcome__players">
+    {% for slot in player_slots %}
+    <div class="report-player">
+      <label class="report-player__pick">
+        <input type="radio" name="winner" value="{{ slot.winner_value }}" class="report-player__radio"{% if slot.is_winner %} checked{% endif %}>
+        <span class="report-player__name">{{ slot.name }}</span>
+        <span class="report-player__winner" aria-hidden="true">Winner</span>
+      </label>
+      {% if shows_scores %}
+      <div class="report-player__score">
+        <input type="number" name="{{ slot.score_field_name }}" value="{{ slot.score|default_if_none:'' }}" min="0" step="1" inputmode="numeric" placeholder="Score" aria-label="{{ slot.score_label }}">
+      </div>
+      {% endif %}
+    </div>
+    {% if forloop.first %}<span class="report-outcome__versus" aria-hidden="true">vs</span>{% endif %}
+    {% endfor %}
+  </div>
+  {% if allows_ties %}
+  <label class="report-outcome__tie">
+    <input type="radio" name="winner" value="{{ tie_winner_value }}" class="report-player__radio"{% if is_tie_selected %} checked{% endif %}>
+    <span>It was a tie</span>
+  </label>
+  {% endif %}
+</fieldset>
+{% endif %}
+{% if response_form %}
+{% include 'tourney/partials/result-form-fields.html' %}
+{% endif %}

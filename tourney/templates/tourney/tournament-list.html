@@ -1,0 +1,35 @@
+{% extends "tourney/_base.html" %}
+
+{% block content %}
+<header class="page-header">
+    <a href="{% url 'tourney:tourney-my-tournaments' %}" class="back-link">My tournaments</a>
+    <div class="page-header__title-row">
+        <h1>{{ title }}</h1>
+    </div>
+</header>
+
+<div class="stack stack--lg">
+    <form method="get" role="search" class="cluster" data-preserve-scroll>
+        <label class="sr-only" for="tournament-search">Search tournaments</label>
+        <input type="search" name="q" id="tournament-search" value="{{ search_query }}" placeholder="Search tournaments">
+        <label class="sr-only" for="tournament-status">Status</label>
+        <select name="status" id="tournament-status">
+            <option value="">Any status</option>
+            {% for value, label in status_choices %}
+            <option value="{{ value }}"{% if value == selected_status %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+        </select>
+        <button type="submit" class="button">Filter</button>
+        {% if is_filtered %}<a href="{{ request.path }}" data-preserve-scroll>Clear filters</a>{% endif %}
+    </form>
+
+    {% if tournaments %}
+        {% include table_template %}
+        {% include "components/pagination.html" with page_obj=tournaments label="Tournament pages" %}
+    {% elif is_filtered %}
+        {% include "components/empty-state.html" with message="No tournaments match these filters." %}
+    {% else %}
+        {% include "components/empty-state.html" with message=empty_message %}
+    {% endif %}
+</div>
+{% endblock %}

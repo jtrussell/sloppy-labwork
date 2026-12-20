@@ -6,6 +6,8 @@ import logging
 import uuid
 from datetime import date, timedelta
 from unittest.mock import patch
+from django.core.management import call_command
+from django.contrib.messages import get_messages
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.contrib.auth.models import User
@@ -23,13 +25,16 @@ from .models import (
 from pmc.models import Event, EventResult, Playgroup, PlaygroupEvent, PlaygroupMember
 from .reporting import (
     ReportError, describe_winner, report_paired_match_result, report_self_scheduled_match_result,
-    RESULT_LOCKED_MESSAGE, INVALID_WINNER_MESSAGE
+    RESULT_LOCKED_MESSAGE, INVALID_WINNER_MESSAGE, BYE_CANNOT_BE_REPORTED_MESSAGE, NO_ACTIVE_ROUND_MESSAGE,
+    NO_OPPONENTS_MESSAGE, NO_PENDING_MATCHES_MESSAGE, NOT_A_STAGE_PARTICIPANT_MESSAGE, OPPONENT_REQUIRED_MESSAGE,
+    TOURNAMENT_CLOSED_MESSAGE
 )
 from .forms import (
     LEVEL_SCORES_MESSAGE, MISSING_BOTH_SCORES_MESSAGE, MISSING_WINNER_MESSAGE, MISSING_WINNER_OR_SCORES_MESSAGE,
     TIES_NOT_ALLOWED_MESSAGE
 )
 from .result_forms import RESULT_FORM_INLINE_ERROR_MESSAGE
+from .round_robin_completion import apply_round_repack, create_selected_missing_matches
 from .session_reports import summarize_session_outcome
 from decks.models import Deck
 from ghostform.models import (
@@ -3196,7 +3201,7 @@ class PodPairingTestCase(PodTestMixin, TestCase):
                     expected_pairs.add(frozenset([first.id, second.id]))
         self.assertEqual(played_pairs, expected_pairs)
 
-    def test_round_robin_new_round_only_when_a_pod_has_unplayed_pairs(self):
+    def test_round_robin_never_creates_new_rounds_and_plans_missing_pairs_instead(self):
         _tournament, stage, stage_players = self._create_stage_with_guest_players(
             6, pairing_strategy='round_robin_scheduled')
         strategy = stage.get_pairing_strategy()
@@ -3210,7 +3215,9 @@ class PodPairingTestCase(PodTestMixin, TestCase):
         for round_obj in stage.rounds.all():
             self._resolve_round_with_player_one_wins(round_obj)
 
-        self.assertTrue(strategy.can_create_new_round(stage))
+        self.assertFalse(strategy.can_create_new_round(stage))
+        self.assertEqual(
+            [planned_match.pod for planned_match in strategy.plan_missing_matches(stage)], [pod_b])
 
     def test_single_elimination_runs_a_bracket_per_pod(self):
         _tournament, stage, stage_players = self._create_stage_with_guest_players(
@@ -4062,6 +4069,526 @@ class FreeForAllReportOpponentsTestCase(TestCase):
 
 
 @override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class RoundRobinMissingMatchesTestCase(PodTestMixin, TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.client.login(username='owner', password='password')
+
+    def _start_stage(self, player_count, pod_names=()):
+        self.tournament, self.stage, self.stage_players = self._create_stage_with_guest_players(
+            player_count, pod_names=pod_names, pairing_strategy='round_robin_scheduled', owner=self.owner)
+        Stage.objects.filter(pk=self.stage.pk).update(round_length_in_minutes=50)
+        self.stage.refresh_from_db()
+        self._pair_round(self.stage, 1)
+
+    def _add_late_entry(self, nickname='Late Entry', pod=None):
+        player = Player.objects.create(tournament=self.tournament, nickname=nickname)
+        seed = self.stage.stage_players.count() + 1
+        return StagePlayer.objects.create(player=player, stage=self.stage, seed=seed, pod=pod)
+
+    def _plan(self):
+        return self.stage.get_pairing_strategy().plan_missing_matches(self.stage)
+
+    def _bye_round_order_of(self, stage_player):
+        return Match.objects.get(
+            round__stage=self.stage, player_one=stage_player, player_two__isnull=True).round.order
+
+    def _missing_matches_url(self):
+        return reverse('tourney:tourney-missing-matches', args=[self.tournament.code])
+
+    def _matches_url(self):
+        return reverse('tourney:tourney-detail-matches', args=[self.tournament.code])
+
+    def _assert_plan_keeps_one_match_per_player_per_round(self, planned_matches):
+        players_by_round_order = {}
+        for match in Match.objects.filter(round__stage=self.stage, player_two__isnull=False):
+            players_by_round_order.setdefault(match.round.order, []).extend(
+                [match.player_one_id, match.player_two_id])
+        for planned_match in planned_matches:
+            players_by_round_order.setdefault(planned_match.round_order, []).extend(
+                [planned_match.player_one.id, planned_match.player_two.id])
+        for round_order, player_ids in players_by_round_order.items():
+            self.assertEqual(len(player_ids), len(set(player_ids)), f'Round {round_order} double books a player')
+
+    def test_complete_round_robin_has_no_missing_matches(self):
+        self._start_stage(5)
+
+        self.assertEqual(self._plan(), [])
+
+    def test_late_entry_in_odd_stage_replaces_each_opponents_bye(self):
+        self._start_stage(5)
+        late_entry = self._add_late_entry()
+
+        planned_matches = self._plan()
+
+        self.assertEqual(len(planned_matches), 5)
+        for planned_match in planned_matches:
+            self.assertIn(late_entry, (planned_match.player_one, planned_match.player_two))
+            opponent = (planned_match.player_one if planned_match.player_two == late_entry
+                        else planned_match.player_two)
+            self.assertFalse(planned_match.is_new_round)
+            self.assertTrue(planned_match.replaces_bye)
+            self.assertEqual(planned_match.round_order, self._bye_round_order_of(opponent))
+
+    def test_late_entry_in_even_stage_goes_into_new_rounds(self):
+        self._start_stage(4)
+        self._add_late_entry()
+
+        planned_matches = self._plan()
+
+        self.assertEqual([planned_match.round_order for planned_match in planned_matches], [4, 5, 6, 7])
+        self.assertTrue(all(planned_match.is_new_round for planned_match in planned_matches))
+
+    def test_late_entry_in_smaller_pod_fills_larger_pods_extra_rounds_first(self):
+        self._start_stage(9, pod_names=('Pod A', 'Pod B'))
+        smaller_pod = min(self.stage.get_pods(), key=lambda pod: pod.stage_players.count())
+        self.assertEqual(smaller_pod.stage_players.count(), 4)
+        self._add_late_entry(pod=smaller_pod)
+
+        planned_matches = self._plan()
+
+        self.assertEqual(
+            [(planned_match.round_order, planned_match.is_new_round) for planned_match in planned_matches],
+            [(4, False), (5, False), (6, True), (7, True)])
+        self.assertTrue(all(planned_match.pod == smaller_pod for planned_match in planned_matches))
+
+    def test_two_late_entries_plan_every_missing_pair_without_double_booking(self):
+        self._start_stage(5)
+        self._add_late_entry('Late One')
+        self._add_late_entry('Late Two')
+
+        planned_matches = self._plan()
+
+        self.assertEqual(len(planned_matches), 11)
+        self._assert_plan_keeps_one_match_per_player_per_round(planned_matches)
+
+    def test_dialog_lists_missing_matches(self):
+        self._start_stage(5)
+        self._add_late_entry()
+
+        response = self.client.get(self._missing_matches_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="missing_match"', count=5)
+        self.assertContains(response, 'replaces bye', count=5)
+        self.assertContains(response, 'replacing a bye where there is one')
+
+    def test_adding_all_replaces_byes_in_place(self):
+        self._start_stage(5)
+        self._add_late_entry()
+        round_count = self.stage.rounds.count()
+        keys = [planned_match.key for planned_match in self._plan()]
+
+        response = self.client.post(self._missing_matches_url(), {'missing_match': keys})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.stage.rounds.count(), round_count)
+        self.assertFalse(Match.objects.filter(round__stage=self.stage, player_two__isnull=True).exists())
+        self.assertFalse(MatchResult.objects.filter(match__round__stage=self.stage).exists())
+        self.assertEqual(self._plan(), [])
+
+    def test_bye_without_result_can_be_replaced(self):
+        self._start_stage(5)
+        MatchResult.objects.filter(match__round__stage=self.stage).delete()
+        self._add_late_entry()
+
+        self.client.post(self._missing_matches_url(), {
+            'missing_match': [planned_match.key for planned_match in self._plan()]})
+
+        self.assertEqual(self._plan(), [])
+
+    def test_adding_a_subset_compacts_new_rounds(self):
+        self._start_stage(4)
+        self._add_late_entry()
+        last_two_keys = [planned_match.key for planned_match in self._plan()][2:]
+
+        self.client.post(self._missing_matches_url(), {'missing_match': last_two_keys})
+
+        new_rounds = list(self.stage.rounds.filter(order__gt=3).order_by('order'))
+        self.assertEqual([round_obj.order for round_obj in new_rounds], [4, 5])
+        self.assertEqual([round_obj.matches.count() for round_obj in new_rounds], [1, 1])
+        self.assertEqual([round_obj.round_length_in_minutes for round_obj in new_rounds], [50, 50])
+        self.assertEqual(len(self._plan()), 2)
+
+    def test_changed_selection_is_skipped(self):
+        self._start_stage(4)
+        self._add_late_entry()
+        match_count = Match.objects.filter(round__stage=self.stage).count()
+        stale_key = self._plan()[0].key.replace('@4', '@2')
+
+        response = self.client.post(self._missing_matches_url(), {'missing_match': [stale_key]}, follow=True)
+
+        self.assertEqual(Match.objects.filter(round__stage=self.stage).count(), match_count)
+        self.assertContains(response, 'Nothing was added')
+
+    def test_nothing_selected_rerenders_dialog_with_error(self):
+        self._start_stage(5)
+        self._add_late_entry()
+
+        response = self.client.post(self._missing_matches_url(), {}, HTTP_HX_REQUEST='true')
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['HX-Retarget'], '#dialog')
+        self.assertContains(response, 'Select at least one match to add.')
+
+    def test_non_admin_cannot_view_or_add_missing_matches(self):
+        self._start_stage(5)
+        self._add_late_entry()
+        User.objects.create_user('visitor', 'visitor@test.com', 'password')
+        self.client.login(username='visitor', password='password')
+
+        self.assertEqual(self.client.get(self._missing_matches_url()).status_code, 403)
+        self.assertEqual(self.client.post(self._missing_matches_url(), {
+            'missing_match': [planned_match.key for planned_match in self._plan()]}).status_code, 403)
+
+    def test_admin_sees_alert_only_when_matches_are_missing(self):
+        self._start_stage(5)
+
+        complete_response = self.client.get(self._matches_url())
+        self._add_late_entry()
+        incomplete_response = self.client.get(self._matches_url())
+
+        self.assertNotContains(complete_response, 'Review missing matches')
+        self.assertEqual(incomplete_response.context['missing_match_count'], 5)
+        self.assertContains(incomplete_response, 'Review missing matches')
+        self.assertFalse(incomplete_response.context['show_unmatched_players'])
+
+    def test_non_admin_does_not_see_alert(self):
+        self._start_stage(5)
+        self._add_late_entry()
+        User.objects.create_user('visitor', 'visitor@test.com', 'password')
+        self.client.login(username='visitor', password='password')
+
+        response = self.client.get(self._matches_url())
+
+        self.assertEqual(response.context['missing_match_count'], 0)
+        self.assertNotContains(response, 'Review missing matches')
+
+    def test_swiss_stage_never_plans_missing_matches(self):
+        self.tournament, self.stage, _stage_players = self._create_stage_with_guest_players(
+            5, pod_names=(), pairing_strategy='swiss', owner=self.owner)
+        self._pair_round(self.stage, 1)
+
+        response = self.client.get(self._matches_url())
+
+        self.assertEqual(response.context['missing_match_count'], 0)
+        self.assertTrue(response.context['show_unmatched_players'])
+
+
+class RoundRobinRepackTestCase(PodTestMixin, TestCase):
+    def _start_stage(self, player_count, pod_names=()):
+        self.tournament, self.stage, self.stage_players = self._create_stage_with_guest_players(
+            player_count, pod_names=pod_names, pairing_strategy='round_robin_scheduled')
+        self._pair_round(self.stage, 1)
+
+    def _add_late_entry_with_missing_matches(self, pod=None):
+        player = Player.objects.create(tournament=self.tournament, nickname='Late Entry')
+        late_entry = StagePlayer.objects.create(
+            player=player, stage=self.stage, seed=self.stage.stage_players.count() + 1, pod=pod)
+        planned_matches = self.stage.get_pairing_strategy().plan_missing_matches(self.stage)
+        create_selected_missing_matches(
+            self.stage, [planned_match.key for planned_match in planned_matches], None)
+        return late_entry
+
+    def _plan_repack(self):
+        return self.stage.get_pairing_strategy().plan_round_repack(self.stage)
+
+    def _match_rounds(self):
+        return dict(Match.objects.filter(round__stage=self.stage).values_list('id', 'round__order'))
+
+    def _assert_each_player_plays_once_per_round(self):
+        for round_obj in self.stage.rounds.all():
+            player_ids = [
+                player_id for match in round_obj.matches.all()
+                for player_id in (match.player_one_id, match.player_two_id) if player_id]
+            self.assertEqual(len(player_ids), len(set(player_ids)), f'{round_obj} double books a player')
+
+    def test_complete_round_robin_has_nothing_to_repack(self):
+        self._start_stage(5)
+
+        self.assertIsNone(self._plan_repack())
+
+    def test_late_entry_rounds_are_packed_into_a_full_round_robin_schedule(self):
+        self._start_stage(4)
+        late_entry = self._add_late_entry_with_missing_matches()
+        reported_match = Match.objects.filter(round__stage=self.stage, player_two=late_entry).last()
+        MatchResult.objects.create(match=reported_match, winner=late_entry, player_one_score=1, player_two_score=3)
+        match_ids_before = set(self._match_rounds())
+        self.assertEqual(self.stage.rounds.count(), 7)
+
+        apply_round_repack(self.stage, self._plan_repack())
+
+        self.assertEqual(list(self.stage.rounds.values_list('order', flat=True)), [1, 2, 3, 4, 5])
+        self.assertEqual(set(self._match_rounds()), match_ids_before)
+        self._assert_each_player_plays_once_per_round()
+        reported_match.refresh_from_db()
+        self.assertEqual(
+            (reported_match.player_two, reported_match.result.winner, reported_match.result.player_two_score),
+            (late_entry, late_entry, 3))
+        self.assertIsNone(self._plan_repack())
+
+    def test_repack_keeps_matches_in_their_current_round_where_possible(self):
+        self._start_stage(4)
+        original_match_rounds = self._match_rounds()
+        self._add_late_entry_with_missing_matches()
+
+        repack_plan = self._plan_repack()
+
+        moved_match_ids = {move.match.id for move in repack_plan.moves}
+        unmoved_original_count = len(set(original_match_rounds) - moved_match_ids)
+        self.assertGreaterEqual(unmoved_original_count, 2)
+
+    def test_repack_with_pods_keeps_pods_apart_and_packs_to_the_largest_pod(self):
+        self._start_stage(8, pod_names=('Pod A', 'Pod B'))
+        pod_a = self.stage.pods.get(name='Pod A')
+        self._add_late_entry_with_missing_matches(pod=pod_a)
+        self.assertGreater(self.stage.rounds.count(), 5)
+
+        apply_round_repack(self.stage, self._plan_repack())
+
+        self.assertEqual(self.stage.rounds.count(), 5)
+        self._assert_no_cross_pod_matches(self.stage)
+        self._assert_each_player_plays_once_per_round()
+        self.assertEqual(Match.objects.filter(round__stage=self.stage, player_two__isnull=False).count(), 10 + 6)
+
+    def test_command_dry_run_changes_nothing_and_real_run_repacks(self):
+        self._start_stage(4)
+        self._add_late_entry_with_missing_matches()
+        match_rounds_before = self._match_rounds()
+
+        call_command('repack_round_robin_rounds', self.tournament.code, '--dry-run', stdout=io.StringIO())
+        self.assertEqual(self._match_rounds(), match_rounds_before)
+        self.assertEqual(self.stage.rounds.count(), 7)
+
+        output = io.StringIO()
+        call_command('repack_round_robin_rounds', self.tournament.code, stdout=output)
+        self.assertIn('7 rounds -> 5 rounds', output.getvalue())
+        self.assertEqual(self.stage.rounds.count(), 5)
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class RoundRobinSingleRoundTestCase(PodTestMixin, TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.client.login(username='owner', password='password')
+
+    def _start_stage(self, player_count, pod_names=()):
+        self.tournament, self.stage, self.stage_players = self._create_stage_with_guest_players(
+            player_count, pod_names=pod_names, pairing_strategy='round_robin_single_round', owner=self.owner)
+        self.only_round = self._pair_round(self.stage, 1)
+
+    def _add_late_entry(self, pod=None):
+        player = Player.objects.create(tournament=self.tournament, nickname='Late Entry')
+        seed = self.stage.stage_players.count() + 1
+        return StagePlayer.objects.create(player=player, stage=self.stage, seed=seed, pod=pod)
+
+    def _plan(self):
+        return self.stage.get_pairing_strategy().plan_missing_matches(self.stage)
+
+    def _stage_matches(self):
+        return Match.objects.filter(round__stage=self.stage)
+
+    def _played_pairs(self):
+        return [
+            frozenset([match.player_one_id, match.player_two_id]) for match in self._stage_matches()]
+
+    def _assert_everyone_plays_everyone_once_without_byes(self, expected_match_count):
+        played_pairs = self._played_pairs()
+        self.assertEqual(len(played_pairs), expected_match_count)
+        self.assertEqual(len(set(played_pairs)), expected_match_count)
+        self.assertFalse(self._stage_matches().filter(player_two__isnull=True).exists())
+        self.assertFalse(MatchResult.objects.filter(match__round__stage=self.stage).exists())
+        self.assertEqual(self.stage.rounds.count(), 1)
+
+    def test_strategy_is_offered_as_round_robin_without_byes(self):
+        strategy = get_pairing_strategy('round_robin_single_round')
+
+        self.assertEqual(strategy.display_name, 'Round Robin (No Byes)')
+        self.assertFalse(strategy.is_self_scheduled())
+        self.assertTrue(strategy.lets_players_report_any_pending_match())
+        self.assertTrue(strategy.supports_missing_match_completion())
+
+    def test_even_player_count_puts_every_pair_in_one_round(self):
+        self._start_stage(4)
+
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=6)
+
+    def test_odd_player_count_has_no_byes(self):
+        self._start_stage(5)
+
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=10)
+
+    def test_first_matches_listed_give_every_player_a_game(self):
+        self._start_stage(6)
+
+        first_three_matches = self._stage_matches().order_by('id')[:3]
+
+        players_in_first_matches = {
+            player_id for match in first_three_matches for player_id in (match.player_one_id, match.player_two_id)}
+        self.assertEqual(len(players_in_first_matches), 6)
+
+    def test_pods_play_their_own_round_robin_in_the_same_round(self):
+        self._start_stage(9, pod_names=('Pod A', 'Pod B'))
+
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=10 + 6)
+        self._assert_no_cross_pod_matches(self.stage)
+
+    def test_new_round_is_offered_while_the_current_round_has_unsettled_matches(self):
+        self._start_stage(4)
+        strategy = self.stage.get_pairing_strategy()
+
+        self.assertFalse(self.only_round.is_complete())
+        self.assertTrue(strategy.can_create_new_round(self.stage))
+        self._resolve_round_with_player_one_wins(self.only_round)
+        self.assertTrue(strategy.can_create_new_round(self.stage))
+
+    def test_creating_a_round_with_unsettled_matches_keeps_them_pending(self):
+        self._start_stage(4)
+
+        response = self.client.post(reverse('tourney:tourney-create-round', args=[self.tournament.code]))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.stage.rounds.count(), 2)
+        self.assertEqual(self.only_round.matches.count(), 6)
+        self.assertEqual(self.stage.get_current_round().matches.count(), 6)
+        self.assertFalse(MatchResult.objects.filter(match__round__stage=self.stage).exists())
+
+    def test_creating_a_round_adds_another_full_round_robin(self):
+        self._start_stage(5)
+        self._resolve_round_with_player_one_wins(self.only_round)
+
+        response = self.client.post(reverse('tourney:tourney-create-round', args=[self.tournament.code]))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.stage.rounds.count(), 2)
+        second_round = self.stage.get_current_round()
+        second_round_pairs = {
+            frozenset([match.player_one_id, match.player_two_id]) for match in second_round.matches.all()}
+        self.assertEqual(second_round.matches.count(), 10)
+        self.assertEqual(len(second_round_pairs), 10)
+        self.assertFalse(second_round.matches.filter(player_two__isnull=True).exists())
+        self.assertEqual(self.only_round.matches.count(), 10)
+        self.assertEqual(self._plan(), [])
+
+    def test_pods_play_their_own_round_robin_in_a_later_round(self):
+        self._start_stage(9, pod_names=('Pod A', 'Pod B'))
+        self._resolve_round_with_player_one_wins(self.only_round)
+
+        second_round = self._pair_round(self.stage, 2)
+
+        self.assertEqual(second_round.matches.count(), 10 + 6)
+        for pod, pod_players in self.stage.get_player_partitions():
+            pod_pairs = {
+                frozenset([match.player_one_id, match.player_two_id])
+                for match in second_round.matches.filter(player_one__pod=pod)}
+            expected_pair_count = len(pod_players) * (len(pod_players) - 1) // 2
+            self.assertEqual(len(pod_pairs), expected_pair_count)
+        self._assert_no_cross_pod_matches(self.stage)
+
+    def test_late_entry_to_a_pod_in_a_later_round_only_plays_that_pod(self):
+        self._start_stage(8, pod_names=('Pod A', 'Pod B'))
+        self._resolve_round_with_player_one_wins(self.only_round)
+        second_round = self._pair_round(self.stage, 2)
+        late_entry_pod = self.stage_players[0].pod
+        late_entry = self._add_late_entry(pod=late_entry_pod)
+
+        planned_matches = self._plan()
+        response = self.client.post(
+            reverse('tourney:tourney-missing-matches', args=[self.tournament.code]),
+            {'missing_match': [planned_match.key for planned_match in planned_matches]})
+
+        self.assertEqual(len(planned_matches), 4)
+        for planned_match in planned_matches:
+            self.assertEqual(planned_match.pod, late_entry_pod)
+            self.assertIn(late_entry, (planned_match.player_one, planned_match.player_two))
+            self.assertEqual(planned_match.round_order, 2)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(second_round.matches.count(), 6 + 6 + 4)
+        self.assertEqual(self.only_round.matches.count(), 6 + 6)
+        self._assert_no_cross_pod_matches(self.stage)
+
+    def test_late_entry_in_a_later_round_is_planned_into_that_round_only(self):
+        self._start_stage(4)
+        self._resolve_round_with_player_one_wins(self.only_round)
+        self._pair_round(self.stage, 2)
+        late_entry = self._add_late_entry()
+
+        planned_matches = self._plan()
+
+        self.assertEqual(len(planned_matches), 4)
+        for planned_match in planned_matches:
+            self.assertIn(late_entry, (planned_match.player_one, planned_match.player_two))
+            self.assertEqual(planned_match.round_order, 2)
+            self.assertFalse(planned_match.is_new_round)
+
+    def test_adding_missing_matches_in_a_later_round_leaves_earlier_rounds_alone(self):
+        self._start_stage(4)
+        self._resolve_round_with_player_one_wins(self.only_round)
+        second_round = self._pair_round(self.stage, 2)
+        self._add_late_entry()
+        keys = [planned_match.key for planned_match in self._plan()]
+
+        response = self.client.post(
+            reverse('tourney:tourney-missing-matches', args=[self.tournament.code]), {'missing_match': keys})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.only_round.matches.count(), 6)
+        self.assertEqual(second_round.matches.count(), 10)
+        self.assertEqual(self.stage.rounds.count(), 2)
+        self.assertEqual(self._plan(), [])
+
+    def test_complete_round_robin_has_no_missing_matches(self):
+        self._start_stage(5)
+
+        self.assertEqual(self._plan(), [])
+
+    def test_late_entry_is_planned_into_the_existing_round(self):
+        self._start_stage(4)
+        late_entry = self._add_late_entry()
+
+        planned_matches = self._plan()
+
+        self.assertEqual(len(planned_matches), 4)
+        for planned_match in planned_matches:
+            self.assertIn(late_entry, (planned_match.player_one, planned_match.player_two))
+            self.assertEqual(planned_match.round_order, 1)
+            self.assertFalse(planned_match.is_new_round)
+            self.assertFalse(planned_match.replaces_bye)
+
+    def test_adding_missing_matches_keeps_a_single_round(self):
+        self._start_stage(4)
+        self._add_late_entry()
+        keys = [planned_match.key for planned_match in self._plan()]
+
+        response = self.client.post(
+            reverse('tourney:tourney-missing-matches', args=[self.tournament.code]), {'missing_match': keys})
+
+        self.assertEqual(response.status_code, 302)
+        self._assert_everyone_plays_everyone_once_without_byes(expected_match_count=10)
+        self.assertEqual(self._plan(), [])
+
+    def test_dialog_explains_matches_join_the_existing_list(self):
+        self._start_stage(4)
+        self._add_late_entry()
+
+        response = self.client.get(reverse('tourney:tourney-missing-matches', args=[self.tournament.code]))
+
+        self.assertContains(response, 'name="missing_match"', count=4)
+        self.assertContains(response, 'Matches are added to the current round. They can be played in any order.')
+        self.assertNotContains(response, 'replacing a bye')
+
+    def test_matches_page_alerts_admin_to_missing_matches_and_hides_unmatched_players(self):
+        self._start_stage(4)
+        self._add_late_entry()
+
+        response = self.client.get(reverse('tourney:tourney-detail-matches', args=[self.tournament.code]))
+
+        self.assertEqual(response.context['missing_match_count'], 4)
+        self.assertContains(response, 'Review missing matches')
+        self.assertFalse(response.context['show_unmatched_players'])
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
 class TournamentCopyTestCase(PodTestMixin, TestCase):
     def setUp(self):
         self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
@@ -4463,12 +4990,22 @@ class TournamentResultFormTestCase(TestCase):
         self.assertEqual(context_values['Tournament code'], self.tournament.code)
         self.assertEqual(context_values['Stage'], 'Main Stage')
         self.assertEqual(context_values['Round'], 1)
-        self.assertEqual(context_values['Player one'], 'Anvil')
-        self.assertEqual(context_values['Player two'], 'Beacon')
-        self.assertEqual(context_values['Winner'], 'Anvil')
+        self.assertEqual(context_values['Player one'], 'user1')
+        self.assertEqual(context_values['Player two'], 'user2')
+        self.assertEqual(context_values['Winner'], 'user1')
         self.assertEqual(context_values['Player one score'], 3)
         self.assertEqual(context_values['Player two score'], 1)
         self.assertTrue(context_values['Result recorded at'])
+
+    def test_response_context_includes_pod_for_pod_matches(self):
+        pod = Pod.objects.create(stage=self.stage, name='Pod A', order=1)
+        StagePlayer.objects.filter(pk__in=[self.anvil.pk, self.beacon.pk]).update(pod=pod)
+
+        self._report('user1', {'winner': self.anvil.id, **self._answers()})
+
+        response = GhostformResponse.objects.get()
+        self.assertEqual([item['label'] for item in response.context][3:6], ['Round', 'Pod', 'Player one'])
+        self.assertEqual(self._context_values(response)['Pod'], 'Pod A')
 
     def test_failed_response_save_rolls_back_result(self):
         with patch('tourney.reporting.record_result_response', side_effect=RuntimeError('boom')):
@@ -4548,7 +5085,7 @@ class TournamentResultFormTestCase(TestCase):
 
         response = GhostformResponse.objects.get()
         context_values = self._context_values(response)
-        self.assertEqual(context_values['Winner'], 'Beacon')
+        self.assertEqual(context_values['Winner'], 'user2')
         self.assertEqual(context_values['Player two score'], 3)
         self.assertFalse(response.is_context_removed)
 
@@ -4577,7 +5114,7 @@ class TournamentResultFormTestCase(TestCase):
         self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.beacon)
         response = GhostformResponse.objects.get()
         self.assertEqual(response.user.username, 'user1')
-        self.assertEqual(self._context_values(response)['Winner'], 'Beacon')
+        self.assertEqual(self._context_values(response)['Winner'], 'user2')
         self.assertEqual(
             GhostformAnswer.objects.get(response=response, question=self.notes_question).value,
             'Actually I won')
@@ -4682,7 +5219,7 @@ class TournamentResultFormTestCase(TestCase):
 
         response = GhostformResponse.objects.get()
         self.assertTrue(response.is_context_removed)
-        self.assertEqual(self._context_values(response)['Winner'], 'Anvil')
+        self.assertEqual(self._context_values(response)['Winner'], 'user1')
 
     def test_rereport_after_reset_creates_new_active_response(self):
         self._report('user1', {'winner': self.anvil.id, **self._answers()})
@@ -4693,8 +5230,8 @@ class TournamentResultFormTestCase(TestCase):
 
         removed_response = GhostformResponse.objects.get(is_context_removed=True)
         active_response = GhostformResponse.objects.get(is_context_removed=False)
-        self.assertEqual(self._context_values(removed_response)['Winner'], 'Anvil')
-        self.assertEqual(self._context_values(active_response)['Winner'], 'Beacon')
+        self.assertEqual(self._context_values(removed_response)['Winner'], 'user1')
+        self.assertEqual(self._context_values(active_response)['Winner'], 'user2')
 
     def test_delete_match_keeps_response_marked_removed(self):
         self._report('user1', {'winner': self.anvil.id, **self._answers()})
@@ -4752,7 +5289,7 @@ class TournamentResultFormTestCase(TestCase):
         self.assertEqual(match.result.winner, self.comet)
         self.assertEqual(response.context_key, f'tourney-match:{match.id}')
         self.assertEqual(self._context_values(response)['Round'], 2)
-        self.assertEqual(self._context_values(response)['Winner'], 'Comet')
+        self.assertEqual(self._context_values(response)['Winner'], 'user3')
 
     def test_matches_page_renders_result_form_for_player(self):
         self.client.login(username='user1', password='password')
@@ -4806,7 +5343,7 @@ class TournamentResultFormTestCase(TestCase):
         csv_rows = list(csv.reader(io.StringIO(csv_response.content.decode())))
         self.assertIn('Winner', csv_rows[0])
         self.assertIn('Linked record removed', csv_rows[0])
-        self.assertEqual(csv_rows[1][csv_rows[0].index('Winner')], 'Anvil')
+        self.assertEqual(csv_rows[1][csv_rows[0].index('Winner')], 'user1')
 
     def test_players_cannot_view_linked_form_responses(self):
         self.client.login(username='user1', password='password')
@@ -5912,8 +6449,8 @@ class MatchExportTestCase(LineupTournamentTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]['Stage'], 'Main Stage')
         self.assertEqual(rows[0]['Round'], '1')
-        self.assertEqual(rows[0]['Player one'], 'Anvil')
-        self.assertEqual(rows[0]['Player two'], 'Beacon')
+        self.assertEqual(rows[0]['Player one'], 'anvil')
+        self.assertEqual(rows[0]['Player two'], 'beacon')
         self.assertEqual(rows[0]['Winner'], '')
         self.assertEqual(rows[0]['TS session'], '')
 
@@ -5923,7 +6460,7 @@ class MatchExportTestCase(LineupTournamentTestCase):
 
         row = self.export_rows()[0]
 
-        self.assertEqual(row['Winner'], 'Beacon')
+        self.assertEqual(row['Winner'], 'beacon')
         self.assertEqual(row['Player one score'], '1')
         self.assertEqual(row['Player two score'], '3')
         self.assertTrue(row['Result recorded at'])
@@ -5947,7 +6484,7 @@ class MatchExportTestCase(LineupTournamentTestCase):
 
         row = self.export_rows()[0]
 
-        self.assertEqual(row['Winner'], 'Anvil')
+        self.assertEqual(row['Winner'], 'anvil')
         self.assertEqual(row['Notes'], 'Close game')
 
     def test_export_includes_each_players_trade_secrets_picks(self):
@@ -5966,7 +6503,7 @@ class MatchExportTestCase(LineupTournamentTestCase):
         self.assertEqual(row['TS Ban (Player two)'], str(self.anvil_decks[0].id))
         self.assertEqual(row['TS Game 1 deck (Player one)'], str(self.anvil_decks[1].id))
         self.assertEqual(row['TS Game 1 deck (Player two)'], str(self.beacon_decks[1].id))
-        self.assertEqual(row['TS Game 1 winner'], 'Beacon')
+        self.assertEqual(row['TS Game 1 winner'], 'beacon')
         self.assertEqual(row['TS Game 1 score (Player one)'], '1')
         self.assertEqual(row['TS Game 1 score (Player two)'], '3')
 
@@ -5988,10 +6525,10 @@ class MatchExportTestCase(LineupTournamentTestCase):
 
         row = self.export_rows()[0]
 
-        self.assertEqual(row['Player one'], 'Beacon')
+        self.assertEqual(row['Player one'], 'beacon')
         self.assertEqual(row['TS Ban (Player one)'], str(self.anvil_decks[0].id))
         self.assertEqual(row['TS Game 1 score (Player one)'], '3')
-        self.assertEqual(row['TS Game 1 winner'], 'Beacon')
+        self.assertEqual(row['TS Game 1 winner'], 'beacon')
 
     def test_export_keeps_columns_of_sessions_from_a_replaced_template(self):
         session = self.start_session(self.match)
@@ -6039,6 +6576,299 @@ class MatchExportTestCase(LineupTournamentTestCase):
         response = self.client.get(self._url('tourney-tournament-detail-admin'))
 
         self.assertContains(response, self._url('tourney-matches-export'))
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class ReportPageTestCase(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.result_form = GhostformForm.objects.create(
+            owner=self.owner, title='Deck Check', status=GhostformForm.Status.PUBLISHED)
+        self.deck_question = GhostformQuestion.objects.create(
+            form=self.result_form, label='Your deck', order=1, is_required=True,
+            answer_type=GhostformQuestion.AnswerType.DECK_LINK)
+        self.notes_question = GhostformQuestion.objects.create(
+            form=self.result_form, label='Notes', order=2)
+        self.tournament = Tournament.objects.create(
+            name='Report Page Night', owner=self.owner, result_form=self.result_form)
+        self.stage = Stage.objects.create(
+            tournament=self.tournament, name='Main Stage', order=1, pairing_strategy='swiss',
+            report_full_scores=Stage.SCORE_REPORTING_OPTIONAL)
+        self.stage_players = []
+        for i, nickname in enumerate(['Anvil', 'Beacon', 'Comet', 'Dynamo'], start=1):
+            user = User.objects.create_user(f'user{i}', f'user{i}@test.com', 'password')
+            player = Player.objects.create(user=user, tournament=self.tournament, nickname=nickname)
+            self.stage_players.append(StagePlayer.objects.create(player=player, stage=self.stage, seed=i))
+        self.anvil, self.beacon, self.comet, self.dynamo = self.stage_players
+        self.round = Round.objects.create(stage=self.stage, order=1)
+        self.match = Match.objects.create(round=self.round, player_one=self.anvil, player_two=self.beacon)
+        self.other_match = Match.objects.create(round=self.round, player_one=self.comet, player_two=self.dynamo)
+
+    def _login(self, username):
+        self.client.login(username=username, password='password')
+
+    def _match_form_url(self, match=None):
+        return reverse('tourney:tourney-report-match-form', args=[self.tournament.code, (match or self.match).id])
+
+    def _entry_url(self):
+        return reverse('tourney:tourney-report', args=[self.tournament.code])
+
+    def _matches_url(self):
+        return reverse('tourney:tourney-detail-matches', kwargs={'tournament_code': self.tournament.code})
+
+    def _answers(self, deck_link=MASTER_VAULT_TEST_DECK_LINK, notes=''):
+        return {
+            f'ghostform-{self.deck_question.get_field_name()}': deck_link,
+            f'ghostform-{self.notes_question.get_field_name()}': notes,
+        }
+
+    def _messages(self, response):
+        return [str(message) for message in get_messages(response.wsgi_request)]
+
+    def _use_self_scheduled_stage(self):
+        Match.objects.filter(round__stage=self.stage).delete()
+        self.stage.pairing_strategy = 'round_robin'
+        self.stage.save()
+
+    def test_match_form_requires_login(self):
+        response = self.client.get(self._match_form_url())
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse('account_login'), response['Location'])
+
+    def test_match_form_is_forbidden_to_players_outside_the_match(self):
+        self._login('user3')
+
+        self.assertEqual(self.client.get(self._match_form_url()).status_code, 403)
+
+    def test_match_form_shows_both_players_and_result_form_questions(self):
+        self._login('user1')
+
+        response = self.client.get(self._match_form_url())
+
+        self.assertContains(response, 'Report result')
+        self.assertContains(response, 'Main Stage · Round 1')
+        self.assertContains(response, f'value="{self.anvil.id}"')
+        self.assertContains(response, f'value="{self.beacon.id}"')
+        self.assertContains(response, 'Your deck')
+        self.assertContains(response, 'Submit result')
+
+    def test_match_form_reports_result_with_answers(self):
+        self._login('user1')
+
+        response = self.client.post(self._match_form_url(), {
+            'winner': self.anvil.id, 'player_one_score': '3', 'player_two_score': '1',
+            **self._answers(notes='Close game'),
+        })
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), ['Match result reported successfully!'])
+        result = MatchResult.objects.get(match=self.match)
+        self.assertEqual((result.winner, result.player_one_score, result.player_two_score), (self.anvil, 3, 1))
+        self.assertEqual(GhostformResponse.objects.get().context_key, f'tourney-match:{self.match.id}')
+
+    def test_match_form_missing_required_answer_keeps_entered_values(self):
+        self._login('user1')
+
+        response = self.client.post(self._match_form_url(), {
+            'winner': self.beacon.id, 'player_one_score': '2', **self._answers(deck_link=''),
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, RESULT_FORM_INLINE_ERROR_MESSAGE)
+        self.assertContains(response, f'value="{self.beacon.id}" class="report-player__radio" checked')
+        self.assertContains(response, 'name="player_one_score" value="2"')
+        self.assertFalse(MatchResult.objects.filter(match=self.match).exists())
+
+    def test_match_form_updates_result_during_its_round(self):
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        self._login('user2')
+
+        response = self.client.get(self._match_form_url())
+        self.assertContains(response, 'Update result')
+        self.assertContains(response, f'value="{self.anvil.id}" class="report-player__radio" checked')
+
+        response = self.client.post(self._match_form_url(), {'winner': self.beacon.id, **self._answers()})
+
+        self.assertEqual(self._messages(response), ['Match result updated successfully!'])
+        self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.beacon)
+
+    def test_locked_match_form_keeps_winner_but_saves_answers(self):
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        Round.objects.create(stage=self.stage, order=2)
+        self._login('user2')
+
+        response = self.client.get(self._match_form_url())
+        self.assertContains(response, RESULT_LOCKED_MESSAGE)
+        self.assertContains(response, 'Reported result: Anvil won')
+        self.assertNotContains(response, 'name="winner"')
+
+        self.client.post(self._match_form_url(), {'winner': self.beacon.id, **self._answers(notes='Late notes')})
+
+        self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.anvil)
+        self.assertTrue(GhostformAnswer.objects.filter(value='Late notes').exists())
+
+    def test_locked_match_form_without_questions_has_nothing_to_submit(self):
+        Tournament.objects.filter(pk=self.tournament.pk).update(result_form=None)
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        Round.objects.create(stage=self.stage, order=2)
+        self._login('user2')
+
+        response = self.client.get(self._match_form_url())
+
+        self.assertContains(response, RESULT_LOCKED_MESSAGE)
+        self.assertNotContains(response, 'class="report-form')
+        self.assertNotContains(response, 'Update result')
+
+    def test_admin_can_change_winner_after_the_round_ends(self):
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        Round.objects.create(stage=self.stage, order=2)
+        self._login('owner')
+
+        self.client.post(self._match_form_url(), {'winner': self.beacon.id})
+
+        self.assertEqual(MatchResult.objects.get(match=self.match).winner, self.beacon)
+
+    def test_closed_tournament_sends_players_back_but_admins_can_report(self):
+        Tournament.objects.filter(pk=self.tournament.pk).update(is_closed=True)
+        self._login('user1')
+
+        response = self.client.get(self._match_form_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [TOURNAMENT_CLOSED_MESSAGE])
+        self._login('owner')
+        self.assertEqual(self.client.get(self._match_form_url()).status_code, 200)
+
+    def test_bye_match_form_sends_player_back(self):
+        bye_match = Match.objects.create(round=self.round, player_one=self.anvil)
+        self._login('user1')
+
+        response = self.client.get(self._match_form_url(bye_match))
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [BYE_CANNOT_BE_REPORTED_MESSAGE])
+
+    def test_report_page_requires_login(self):
+        response = self.client.get(self._entry_url())
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(reverse('account_login'), response['Location'])
+
+    def test_report_page_sends_paired_player_to_their_current_match(self):
+        self._login('user2')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._match_form_url(), fetch_redirect_response=False)
+
+    def test_report_page_sends_non_participant_back_with_message(self):
+        self._login('owner')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NOT_A_STAGE_PARTICIPANT_MESSAGE])
+
+    def test_report_page_without_a_round_sends_player_back_with_message(self):
+        Round.objects.filter(stage=self.stage).delete()
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NO_ACTIVE_ROUND_MESSAGE])
+
+    def test_report_page_sends_round_robin_player_with_one_pending_match_to_it(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._match_form_url(), fetch_redirect_response=False)
+
+    def test_report_page_lists_round_robin_pending_matches_across_rounds(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        later_round = Round.objects.create(stage=self.stage, order=2)
+        later_match = Match.objects.create(round=later_round, player_one=self.comet, player_two=self.anvil)
+        reported_match = Match.objects.create(round=later_round, player_one=self.anvil, player_two=self.dynamo)
+        MatchResult.objects.create(match=reported_match, winner=self.anvil)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self._match_form_url())
+        self.assertContains(response, self._match_form_url(later_match))
+        self.assertNotContains(response, self._match_form_url(reported_match))
+        self.assertContains(response, 'vs Beacon')
+        self.assertContains(response, 'vs Comet')
+
+    def test_report_page_without_pending_round_robin_matches_sends_player_back(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NO_PENDING_MATCHES_MESSAGE])
+
+    def test_self_scheduled_report_page_lists_opponents_not_yet_played_this_round(self):
+        self._use_self_scheduled_stage()
+        Match.objects.create(round=self.round, player_one=self.anvil, player_two=self.comet)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'<option value="{self.beacon.id}">Beacon</option>', html=True)
+        self.assertContains(response, f'<option value="{self.dynamo.id}">Dynamo</option>', html=True)
+        self.assertNotContains(response, f'<option value="{self.comet.id}">')
+        self.assertContains(response, 'value="me"')
+        self.assertContains(response, 'value="them"')
+
+    def test_self_scheduled_report_page_creates_match_with_result_and_answers(self):
+        self._use_self_scheduled_stage()
+        self._login('user1')
+
+        response = self.client.post(self._entry_url(), {
+            'opponent': self.beacon.id, 'winner': 'them', 'my_score': '1', 'their_score': '3',
+            **self._answers(),
+        })
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), ['Match result submitted successfully! Winner: Beacon'])
+        match = Match.objects.get(round=self.round)
+        self.assertEqual((match.player_one, match.player_two, match.result.winner),
+                         (self.anvil, self.beacon, self.beacon))
+        self.assertTrue(GhostformResponse.objects.filter(context_key=f'tourney-match:{match.id}').exists())
+
+    def test_self_scheduled_report_page_without_opponent_keeps_entered_values(self):
+        self._use_self_scheduled_stage()
+        self._login('user1')
+
+        response = self.client.post(self._entry_url(), {'winner': 'me', 'my_score': '3', **self._answers()})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, OPPONENT_REQUIRED_MESSAGE)
+        self.assertContains(response, 'value="me" class="report-player__radio" checked')
+        self.assertContains(response, 'name="my_score" value="3"')
+        self.assertFalse(Match.objects.filter(round=self.round).exists())
+
+    def test_self_scheduled_report_page_without_opponents_sends_player_back(self):
+        self._use_self_scheduled_stage()
+        for opponent in (self.beacon, self.comet, self.dynamo):
+            Match.objects.create(round=self.round, player_one=self.anvil, player_two=opponent)
+        self._login('user1')
+
+        response = self.client.get(self._entry_url())
+
+        self.assertRedirects(response, self._matches_url(), fetch_redirect_response=False)
+        self.assertEqual(self._messages(response), [NO_OPPONENTS_MESSAGE])
 
 
 class SessionReportTestCase(LineupTournamentTestCase):
@@ -6386,3 +7216,321 @@ class SessionReportTestCase(LineupTournamentTestCase):
         self.assertContains(rejected_response, RESULT_FORM_INLINE_ERROR_MESSAGE)
         self.assertFalse(has_result_after_rejection)
         self.assertEqual(GhostformAnswer.objects.get(question=notes_question).value, 'Close game')
+
+
+class SwissLossLimitTestCase(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('loss_limit_owner', 'owner@test.com', 'password')
+        self.tournament = Tournament.objects.create(name='Loss Limit Open', owner=self.owner)
+        self.stage = Stage.objects.create(
+            tournament=self.tournament, name='Main Stage', order=1, pairing_strategy='swiss',
+            drop_after_losses=1)
+        self.stage.set_ranking_criteria([{'key': 'wins', 'enabled': True}, {'key': 'seed', 'enabled': True}])
+        self.stage_players = [self._add_stage_player(seed) for seed in range(1, 5)]
+        self.client.force_login(self.owner)
+
+    def _add_stage_player(self, seed):
+        user = User.objects.create_user(f'loss_limit_player_{seed}', f'player{seed}@test.com', 'password')
+        player = Player.objects.create(user=user, tournament=self.tournament)
+        return StagePlayer.objects.create(player=player, stage=self.stage, seed=seed)
+
+    def _play_round(self, outcomes):
+        round_obj = Round.objects.create(
+            stage=self.stage, order=self.stage.rounds.count() + 1)
+        for player_one, player_two, winner in outcomes:
+            match = Match.objects.create(round=round_obj, player_one=player_one, player_two=player_two)
+            MatchResult.objects.create(match=match, winner=winner)
+        return round_obj
+
+    def _play_first_round_with_seeds_one_and_three_winning(self):
+        first, second, third, fourth = self.stage_players
+        return self._play_round([(first, second, first), (third, fourth, third)])
+
+    def _create_round(self):
+        return self.client.post(
+            reverse('tourney:tourney-create-round', kwargs={'tournament_code': self.tournament.code}))
+
+    def _dropped_seeds(self):
+        return sorted(
+            stage_player.seed for stage_player in self.stage.stage_players.select_related('player')
+            if stage_player.player.status == Player.PlayerStatus.DROPPED)
+
+    def _paired_seeds_in_current_round(self):
+        current_round = self.stage.get_current_round()
+        return sorted(
+            stage_player.seed
+            for match in current_round.matches.select_related('player_one', 'player_two')
+            for stage_player in (match.player_one, match.player_two) if stage_player is not None)
+
+    def test_players_at_the_loss_limit_are_dropped_and_not_paired(self):
+        self._play_first_round_with_seeds_one_and_three_winning()
+        response = self._create_round()
+        self.assertEqual(self._dropped_seeds(), [2, 4])
+        self.assertEqual(self.stage.rounds.count(), 2)
+        self.assertEqual(self._paired_seeds_in_current_round(), [1, 3])
+        success_message = str(list(get_messages(response.wsgi_request))[-1])
+        self.assertIn('Dropped with 1 loss or more: loss_limit_player_2, loss_limit_player_4.', success_message)
+
+    def test_each_automatic_drop_is_logged(self):
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self._create_round()
+        drop_logs = TournamentActionLog.objects.filter(
+            tournament=self.tournament, action_type=TournamentActionLog.ActionType.DROP_PLAYER)
+        self.assertEqual(drop_logs.count(), 2)
+        self.assertTrue(all('automatically' in log.description for log in drop_logs))
+
+    def test_players_under_the_loss_limit_stay_in(self):
+        Stage.objects.filter(pk=self.stage.pk).update(drop_after_losses=2)
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self._create_round()
+        self.assertEqual(self._dropped_seeds(), [])
+        self.assertEqual(self._paired_seeds_in_current_round(), [1, 2, 3, 4])
+
+    def test_nobody_is_dropped_without_a_loss_limit(self):
+        Stage.objects.filter(pk=self.stage.pk).update(drop_after_losses=None)
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self._create_round()
+        self.assertEqual(self._dropped_seeds(), [])
+
+    def test_ties_and_byes_do_not_count_as_losses(self):
+        first, second, third, fourth = self.stage_players
+        self._play_round([(first, second, None), (third, None, third)])
+        fourth.player.status = Player.PlayerStatus.DROPPED
+        fourth.player.save()
+        self._create_round()
+        self.assertEqual(self._dropped_seeds(), [4])
+        self.assertEqual(self._paired_seeds_in_current_round(), [1, 2, 3])
+
+    def test_round_is_refused_when_fewer_than_two_players_would_remain(self):
+        first, second, third, fourth = self.stage_players
+        self._play_round([(first, second, first), (third, fourth, third)])
+        self._play_round([(first, third, first), (second, fourth, second)])
+        response = self._create_round()
+        self.assertEqual(self._dropped_seeds(), [])
+        self.assertEqual(self.stage.rounds.count(), 2)
+        self.assertIn('nobody was dropped', str(list(get_messages(response.wsgi_request))[-1]))
+
+    def test_loss_limit_only_applies_to_swiss_stages(self):
+        Stage.objects.filter(pk=self.stage.pk).update(pairing_strategy='single_elimination')
+        self.stage.refresh_from_db()
+        self._play_first_round_with_seeds_one_and_three_winning()
+        self.assertEqual(self.stage.find_active_stage_players_at_loss_limit(), [])
+
+    def test_form_keeps_the_loss_limit_for_swiss_only(self):
+        form_data = {
+            'name': 'Limit Cup', 'main_score_reporting': Stage.SCORE_REPORTING_DISABLED,
+            'main_allow_ties': False, 'main_drop_after_losses': 2,
+            'playoff_score_reporting': Stage.SCORE_REPORTING_DISABLED,
+        }
+        swiss_form = TournamentForm({**form_data, 'main_pairing_strategy': 'swiss'}, user=self.owner)
+        elimination_form = TournamentForm(
+            {**form_data, 'main_pairing_strategy': 'single_elimination'}, user=self.owner)
+        self.assertTrue(swiss_form.is_valid(), swiss_form.errors)
+        self.assertTrue(elimination_form.is_valid(), elimination_form.errors)
+        self.assertEqual(swiss_form.cleaned_data['main_drop_after_losses'], 2)
+        self.assertIsNone(elimination_form.cleaned_data['main_drop_after_losses'])
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class TournamentListTestCase(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user('lister', 'lister@test.com', 'password')
+        self.opponent_user = User.objects.create_user('opponent', 'opponent@test.com', 'password')
+        self.client.login(username='lister', password='password')
+
+    def _create_tournament(self, name, owner=None, **fields):
+        return Tournament.objects.create(name=name, owner=owner, **fields)
+
+    def _join(self, tournament, user=None, status=Player.PlayerStatus.ACTIVE):
+        return Player.objects.create(tournament=tournament, user=user or self.user, status=status)
+
+    def _create_played_in_tournament(self, name, **fields):
+        tournament = self._create_tournament(name, **fields)
+        self._join(tournament)
+        return tournament
+
+    def _add_match_against_opponent(self, tournament, player, has_result=False, is_bye=False):
+        stage, _created = Stage.objects.get_or_create(
+            tournament=tournament, order=1, defaults={'name': 'Main Stage', 'pairing_strategy': 'swiss'})
+        round_obj, _created = Round.objects.get_or_create(stage=stage, order=1)
+        opponent, _created = Player.objects.get_or_create(tournament=tournament, user=self.opponent_user)
+        reporter, _created = StagePlayer.objects.get_or_create(player=player, stage=stage, defaults={'seed': 1})
+        opposing_stage_player, _created = StagePlayer.objects.get_or_create(
+            player=opponent, stage=stage, defaults={'seed': 2})
+        match = Match.objects.create(
+            round=round_obj, player_one=reporter, player_two=None if is_bye else opposing_stage_player)
+        if has_result:
+            MatchResult.objects.create(match=match, winner=reporter)
+        return match
+
+    def _names(self, tournaments):
+        return [tournament.name for tournament in tournaments]
+
+    def _pending_match_count(self, response, tournament):
+        return next(
+            listed.pending_match_count for listed in response.context['player_tournaments']
+            if listed.pk == tournament.pk)
+
+    def test_playing_list_comes_before_admin_list(self):
+        self._create_played_in_tournament('Played Open')
+        self._create_tournament('Owned Open', owner=self.user)
+
+        content = self.client.get(reverse('tourney:tourney-my-tournaments')).content.decode()
+
+        self.assertLess(content.index("Tournaments I'm Playing In"), content.index('Tournaments I Admin'))
+        self.assertLess(content.index('Played Open'), content.index('Owned Open'))
+
+    def test_closed_tournaments_are_left_off_the_main_page(self):
+        self._create_played_in_tournament('Played Open')
+        self._create_played_in_tournament('Played Closed', is_closed=True)
+        self._create_tournament('Owned Open', owner=self.user)
+        self._create_tournament('Owned Closed', owner=self.user, is_closed=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._names(response.context['player_tournaments']), ['Played Open'])
+        self.assertEqual(self._names(response.context['admin_tournaments']), ['Owned Open'])
+        self.assertNotContains(response, 'Played Closed')
+        self.assertNotContains(response, 'Owned Closed')
+
+    def test_main_page_caps_each_list_and_links_to_the_full_lists(self):
+        for number in range(12):
+            self._create_played_in_tournament(f'Played {number}')
+            self._create_tournament(f'Owned {number}', owner=self.user)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(len(response.context['player_tournaments']), 10)
+        self.assertEqual(len(response.context['admin_tournaments']), 10)
+        self.assertContains(response, reverse('tourney:tourney-playing-list'))
+        self.assertContains(response, reverse('tourney:tourney-admin-list'))
+        self.assertNotContains(response, 'class="pagination"')
+
+    def test_main_page_explains_when_only_closed_tournaments_exist(self):
+        self._create_played_in_tournament('Played Closed', is_closed=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertContains(response, 'not playing in any open tournaments')
+        self.assertContains(response, reverse('tourney:tourney-playing-list'))
+
+    def test_pending_matches_are_counted_for_the_player(self):
+        tournament = self._create_played_in_tournament('Played Open', is_accepting_registrations=False)
+        player = tournament.players.get(user=self.user)
+        self._add_match_against_opponent(tournament, player)
+        self._add_match_against_opponent(tournament, player)
+        self._add_match_against_opponent(tournament, player, has_result=True)
+        self._add_match_against_opponent(tournament, player, is_bye=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 2)
+        self.assertContains(response, '2 pending')
+
+    def test_tournament_without_pending_matches_shows_no_pending_badge(self):
+        tournament = self._create_played_in_tournament('Played Open')
+        self._add_match_against_opponent(tournament, tournament.players.get(user=self.user), has_result=True)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 0)
+        self.assertNotContains(response, 'pending</span>')
+
+    def test_pending_matches_of_other_players_are_not_counted(self):
+        tournament = self._create_played_in_tournament('Played Open')
+        third_user = User.objects.create_user('third', 'third@test.com', 'password')
+        self._add_match_against_opponent(tournament, self._join(tournament, user=third_user))
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 0)
+
+    def test_dropped_player_has_no_pending_matches(self):
+        tournament = self._create_tournament('Played Open')
+        player = self._join(tournament, status=Player.PlayerStatus.DROPPED)
+        self._add_match_against_opponent(tournament, player)
+
+        response = self.client.get(reverse('tourney:tourney-my-tournaments'))
+
+        self.assertEqual(self._pending_match_count(response, tournament), 0)
+
+    def test_closed_tournament_has_no_pending_matches_on_the_full_list(self):
+        tournament = self._create_played_in_tournament('Played Closed', is_closed=True)
+        self._add_match_against_opponent(tournament, tournament.players.get(user=self.user))
+
+        response = self.client.get(reverse('tourney:tourney-playing-list'))
+
+        self.assertEqual(response.context['tournaments'][0].pending_match_count, 0)
+        self.assertNotContains(response, 'pending</span>')
+
+    def test_playing_list_includes_closed_tournaments_and_only_ones_i_play_in(self):
+        self._create_played_in_tournament('Played Open')
+        self._create_played_in_tournament('Played Closed', is_closed=True)
+        self._create_tournament('Owned Open', owner=self.user)
+        self._create_tournament('Somebody Else', owner=self.opponent_user)
+
+        response = self.client.get(reverse('tourney:tourney-playing-list'))
+
+        self.assertEqual(self._names(response.context['tournaments']), ['Played Open', 'Played Closed'])
+        self.assertContains(response, 'Pending Matches')
+
+    def test_admin_list_includes_owned_and_co_administered_tournaments(self):
+        self._create_tournament('Owned Closed', owner=self.user, is_closed=True)
+        co_administered = self._create_tournament('Co Administered', owner=self.opponent_user)
+        TournamentAdmin.objects.create(tournament=co_administered, user=self.user)
+        self._create_played_in_tournament('Played Open')
+
+        response = self.client.get(reverse('tourney:tourney-admin-list'))
+
+        self.assertEqual(self._names(response.context['tournaments']), ['Co Administered', 'Owned Closed'])
+        self.assertContains(response, 'Copy tournament')
+
+    def test_status_filter_narrows_the_list(self):
+        self._create_played_in_tournament('Registering')
+        self._create_played_in_tournament('Underway', is_accepting_registrations=False)
+        self._create_played_in_tournament('Finished', is_closed=True)
+        url = reverse('tourney:tourney-playing-list')
+
+        names_by_status = {
+            status: self._names(self.client.get(url, {'status': status}).context['tournaments'])
+            for status in ('registration', 'in_progress', 'closed', 'nonsense')
+        }
+
+        self.assertEqual(names_by_status['registration'], ['Registering'])
+        self.assertEqual(names_by_status['in_progress'], ['Underway'])
+        self.assertEqual(names_by_status['closed'], ['Finished'])
+        self.assertEqual(names_by_status['nonsense'], ['Underway', 'Registering', 'Finished'])
+
+    def test_search_filters_by_name_and_combines_with_status(self):
+        self._create_tournament('Spring Vault Tour', owner=self.user)
+        self._create_tournament('Spring Sealed', owner=self.user, is_closed=True)
+        self._create_tournament('Autumn Archon', owner=self.user)
+        url = reverse('tourney:tourney-admin-list')
+
+        search_response = self.client.get(url, {'q': 'spring'})
+        combined_response = self.client.get(url, {'q': 'spring', 'status': 'closed'})
+        no_match_response = self.client.get(url, {'q': 'winter'})
+
+        self.assertCountEqual(
+            self._names(search_response.context['tournaments']), ['Spring Vault Tour', 'Spring Sealed'])
+        self.assertEqual(self._names(combined_response.context['tournaments']), ['Spring Sealed'])
+        self.assertContains(no_match_response, 'No tournaments match these filters.')
+        self.assertContains(search_response, 'Clear filters')
+
+    def test_full_list_pages_and_keeps_filters_in_page_links(self):
+        for number in range(25):
+            self._create_tournament(f'Spring {number}', owner=self.user)
+        url = reverse('tourney:tourney-admin-list')
+
+        first_page = self.client.get(url, {'q': 'spring'})
+        second_page = self.client.get(url, {'q': 'spring', 'page': 2})
+
+        self.assertEqual(len(first_page.context['tournaments']), 20)
+        self.assertEqual(len(second_page.context['tournaments']), 5)
+        self.assertContains(first_page, '?page=2&amp;q=spring')
+
+    def test_full_lists_require_login(self):
+        self.client.logout()
+
+        for url_name in ('tourney:tourney-playing-list', 'tourney:tourney-admin-list'):
+            self.assertEqual(self.client.get(reverse(url_name)).status_code, 302)

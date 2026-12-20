@@ -1,8 +1,10 @@
 from . import engine
 from .engine import SEATS, Seat
-from .models import PlayResult, SessionDeck, StepSubmission, TemplateStep
+from .models import MatchupSample, PlayResult, SessionDeck, StepSubmission, TemplateStep
 
 BANNED_MATCHUP_CELL = 'Banned'
+UNDRAWN_MATCHUP_CELL = 'Not drawn'
+SAMPLE_COLUMN_COUNT = 1
 PARTICIPANT_COUNT = len(SEATS)
 PLAY_STEP_COLUMN_COUNT = 2 * PARTICIPANT_COUNT + 2
 
@@ -24,6 +26,8 @@ def get_step_headers(step_specs, column_prefix, participant_labels):
             headers.extend(f'{label} deck ({participant})' for participant in participant_labels)
             headers.append(f'{label} winner')
             headers.extend(f'{label} score ({participant})' for participant in participant_labels)
+        elif spec.is_sample:
+            headers.append(label)
         else:
             headers.extend(f'{label} ({participant})' for participant in participant_labels)
     return headers
@@ -38,6 +42,7 @@ class SessionExporter:
         self.picks = {}
         self.banned_matchup_orders = {}
         self.load_submissions(sessions)
+        self.drawn_matchup_orders = self.load_drawn_matchup_orders(session_ids)
         self.results = {
             (result.session_id, result.step.order): result
             for result in PlayResult.objects.filter(session_id__in=session_ids).select_related('step')
@@ -51,6 +56,27 @@ class SessionExporter:
         for session_id, seat, deck_id in session_decks:
             submitted_deck_ids.setdefault((session_id, seat), []).append(str(deck_id))
         return submitted_deck_ids
+
+    @staticmethod
+    def load_drawn_matchup_orders(session_ids):
+        drawn_matchup_orders = {}
+        samples = MatchupSample.objects.filter(session_id__in=session_ids).values_list(
+            'session_id', 'step__order', 'matchup__order')
+        for session_id, sample_order, matchup_order in samples:
+            drawn_matchup_orders.setdefault(session_id, {})[sample_order] = matchup_order
+        return drawn_matchup_orders
+
+    def is_undrawn(self, session, spec):
+        return any(
+            sample_order > spec.order and matchup_order != spec.order
+            for sample_order, matchup_order in self.drawn_matchup_orders.get(session.id, {}).items())
+
+    def drawn_matchup_cell(self, session, spec):
+        step_specs = self.step_specs_by_template_id.get(session.template_id, [])
+        matchup_order = self.drawn_matchup_orders.get(session.id, {}).get(spec.order)
+        if matchup_order is None:
+            return ''
+        return engine.game_label(step_specs, step_specs[matchup_order])
 
     def load_submissions(self, sessions):
         revealed_step_counts = {session.id: session.revealed_step_count for session in sessions}
@@ -91,13 +117,19 @@ class SessionExporter:
                     for seat in participant_seats)
             elif spec.is_play:
                 cells.extend(self.play_cells(session, spec, participant_seats, participant_names_by_seat))
+            elif spec.is_sample:
+                cells.append(self.drawn_matchup_cell(session, spec))
             else:
                 cells.extend(self.picked_cell(session, spec, seat) for seat in participant_seats)
         return cells
 
     @staticmethod
     def blank_step_cells(spec):
-        return [''] * (PLAY_STEP_COLUMN_COUNT if spec.is_play else PARTICIPANT_COUNT)
+        if spec.is_play:
+            return [''] * PLAY_STEP_COLUMN_COUNT
+        if spec.is_sample:
+            return [''] * SAMPLE_COLUMN_COUNT
+        return [''] * PARTICIPANT_COUNT
 
     def join(self, values):
         return self.selection_delimiter.join(values)
@@ -109,6 +141,8 @@ class SessionExporter:
         result = self.results.get((session.id, spec.order))
         if spec.order in self.banned_matchup_orders.get(session.id, ()):
             winner = BANNED_MATCHUP_CELL
+        elif self.is_undrawn(session, spec):
+            winner = UNDRAWN_MATCHUP_CELL
         elif result is not None:
             winner = participant_names_by_seat[result.winner_seat]
         else:

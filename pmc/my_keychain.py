@@ -200,7 +200,7 @@ def _box_match_item(user, box_match):
         playgroup_name=league.playgroup.name,
         url=reverse('pmc-pg-box-league-match-result', kwargs={
             'slug': league.playgroup.slug, 'league_id': league.pk, 'box_match_id': box_match.pk}),
-        action_label=_('Record Result'),
+        action_label=_('Open Match'),
         due_on=_end_of_day(session.ends_on),
         event=None,
         is_registered=False,

@@ -7,7 +7,7 @@ from django.db.models import Q
 from .forms import (
     TIES_NOT_ALLOWED_MESSAGE, MatchResultForm, describe_missing_winner, infer_winner_from_scores
 )
-from .models import Match, MatchResult, StagePlayer, TournamentActionLog
+from .models import Match, MatchResult, Player, StagePlayer, TournamentActionLog
 from .result_forms import build_result_response_form, is_result_response_form_valid, record_result_response
 
 
@@ -24,6 +24,9 @@ OPPONENT_OUTSIDE_POD_MESSAGE = 'You can only report matches against players in y
 DUPLICATE_MATCH_MESSAGE = 'You already have a match against this opponent in this round.'
 INVALID_WINNER_MESSAGE = 'Invalid winner selection.'
 INVALID_SCORE_MESSAGE = 'Invalid score entered.'
+NO_MATCH_MESSAGE = 'You don\'t have a match in the current round.'
+NO_PENDING_MATCHES_MESSAGE = 'You don\'t have any unreported matches in this stage.'
+NO_OPPONENTS_MESSAGE = 'There\'s no one left in your pod to report a match against this round.'
 
 SELF_REPORTED_WINNER_ME = 'me'
 SELF_REPORTED_WINNER_THEM = 'them'
@@ -71,6 +74,37 @@ def can_user_add_match(tournament, user):
         current_stage.get_pairing_strategy().is_self_scheduled() and
         tournament.players.filter(user=user).exists()
     )
+
+
+def find_current_round_match(current_round, reporter):
+    return current_round.matches.filter(Q(player_one=reporter) | Q(player_two=reporter)).first()
+
+
+def find_pending_matches(stage, reporter):
+    return list(Match.objects.filter(
+        Q(player_one=reporter) | Q(player_two=reporter),
+        round__stage=stage,
+        player_two__isnull=False,
+        result__isnull=True,
+    ).select_related('round', 'player_one__player', 'player_two__player').order_by('round__order', 'id'))
+
+
+def find_opponent_in(match, reporter):
+    return match.player_two if match.player_one_id == reporter.id else match.player_one
+
+
+def describe_pending_match(match, reporter):
+    return f'{find_opponent_in(match, reporter).player.get_display_name()} · Round {match.round.order}'
+
+
+def find_available_opponents(stage, current_round, reporter):
+    already_played_ids = set()
+    for played_match in current_round.matches.filter(Q(player_one=reporter) | Q(player_two=reporter)):
+        already_played_ids.update([played_match.player_one_id, played_match.player_two_id])
+    candidates = stage.stage_players.filter(
+        player__status=Player.PlayerStatus.ACTIVE
+    ).exclude(id=reporter.id).exclude(id__in=already_played_ids).select_related('player__user')
+    return [candidate for candidate in candidates if reporter.is_in_same_pod_as(candidate)]
 
 
 def describe_winner(result):

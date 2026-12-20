@@ -5,14 +5,16 @@ from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.db import transaction, IntegrityError
 from django.db import models
-from django.db.models import Q, F, Case, When, Value, IntegerField
-from django.http import Http404, HttpResponse, HttpResponseRedirect
+from django.db.models import Q, F, Case, Count, When, Value, IntegerField, OuterRef, Subquery
+from django.db.models.functions import Coalesce
+from django.http import Http404, HttpResponse, HttpResponseNotAllowed, HttpResponseRedirect
 from django.shortcuts import render, get_object_or_404
 from django.urls import reverse
 from django.views.decorators.http import require_POST, require_GET, require_http_methods
 from django.utils.html import format_html
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
+from django_htmx.http import reswap, retarget
 import json
 import re
 from urllib.parse import urlparse, parse_qs, urlencode
@@ -33,16 +35,24 @@ from .result_forms import (
     RESULT_FORM_INLINE_ERROR_MESSAGE, get_result_report_error_message
 )
 from .reporting import (
-    ReportError, can_user_add_match, can_user_edit_match, describe_winner, is_user_in_match,
-    report_paired_match_result, report_self_scheduled_match_result
+    BYE_CANNOT_BE_REPORTED_MESSAGE, NO_ACTIVE_ROUND_MESSAGE, NO_ACTIVE_STAGE_MESSAGE, NO_MATCH_MESSAGE,
+    NO_OPPONENTS_MESSAGE, NO_PENDING_MATCHES_MESSAGE, NOT_A_STAGE_PARTICIPANT_MESSAGE, RESULT_LOCKED_MESSAGE,
+    SELF_REPORTED_WINNER_TIE, TOURNAMENT_CLOSED_MESSAGE, ReportError, can_user_add_match, can_user_edit_match,
+    describe_winner, find_available_opponents, find_current_round_match, find_opponent_in, find_pending_matches,
+    is_result_locked_for, is_user_in_match, report_paired_match_result, report_self_scheduled_match_result
 )
 from .exports import write_matches_csv
 from .lineups import build_registration_lineup_context
 from .match_sessions import get_or_create_match_session
+from .round_robin_completion import (
+    MISSING_MATCH_FIELD_NAME, create_selected_missing_matches, find_planned_missing_matches,
+    group_planned_matches_by_pod
+)
 from .session_reports import (
-    TIE_WINNER_VALUE, build_player_slots, build_report_panel, can_user_report_from_session,
-    choose_prefilled_values, describe_prefill_source, describe_result, does_stage_report_scores,
-    get_reported_result, parse_submitted_values, summarize_session_outcome
+    TIE_WINNER_VALUE, ReportValues, build_player_slots, build_report_panel, build_self_scheduled_slots,
+    can_user_report_from_session, choose_prefilled_values, describe_prefill_source, describe_result,
+    does_stage_report_scores, get_reported_result, get_reported_values, parse_submitted_values,
+    summarize_session_outcome
 )
 from pmc.models import Playgroup, Event, EventResult, PlaygroupEvent, RankingPointsService
 from trade_secrets.deck_sources import build_deck_source_form, get_deck_source_errors
@@ -314,42 +324,103 @@ def group_matches_by_pod(matches, pods):
     return pod_groups
 
 
-@login_required
-def my_tournaments(request):
+MY_TOURNAMENTS_PREVIEW_SIZE = 10
+TOURNAMENT_LIST_PAGE_SIZE = 20
+TOURNAMENT_STATUS_FILTERS = {
+    'registration': ('Open Registration', Q(is_closed=False, is_accepting_registrations=True)),
+    'in_progress': ('In Progress', Q(is_closed=False, is_accepting_registrations=False)),
+    'closed': ('Closed', Q(is_closed=True)),
+}
+
+
+def order_tournaments_by_status(tournaments):
     status_order = Case(
         When(is_closed=True, then=Value(2)),
         When(is_accepting_registrations=True, then=Value(1)),
         default=Value(0),
         output_field=IntegerField()
     )
+    return tournaments.annotate(status_order=status_order).order_by('status_order', '-created_on', '-id')
 
-    admin_tournaments = Tournament.objects.filter(
-        models.Q(owner=request.user) |
-        models.Q(tournament_admins__user=request.user)
-    ).distinct().annotate(
-        status_order=status_order
-    ).order_by('status_order', '-created_on')
 
-    player_tournaments = Tournament.objects.filter(
-        players__user=request.user
-    ).annotate(
-        status_order=status_order
-    ).order_by('status_order', '-created_on')
+def count_pending_matches_of(user):
+    is_active_player_one = Q(
+        player_one__player__user=user, player_one__player__status=Player.PlayerStatus.ACTIVE)
+    is_active_player_two = Q(
+        player_two__player__user=user, player_two__player__status=Player.PlayerStatus.ACTIVE)
+    pending_match_counts = Match.objects.filter(
+        is_active_player_one | is_active_player_two,
+        round__stage__tournament=OuterRef('pk'),
+        round__stage__tournament__is_closed=False,
+        player_two__isnull=False,
+        result__isnull=True,
+    ).order_by().values('round__stage__tournament').annotate(total=Count('pk')).values('total')
+    return Coalesce(Subquery(pending_match_counts, output_field=IntegerField()), Value(0))
 
-    admin_paginator = Paginator(admin_tournaments, 10)
-    player_paginator = Paginator(player_tournaments, 10)
 
-    admin_page = request.GET.get('admin_page', 1)
-    player_page = request.GET.get('player_page', 1)
+def find_tournaments_user_plays_in(user):
+    return order_tournaments_by_status(
+        Tournament.objects.filter(players__user=user).annotate(
+            pending_match_count=count_pending_matches_of(user)))
 
-    admin_tournaments_page = admin_paginator.get_page(admin_page)
-    player_tournaments_page = player_paginator.get_page(player_page)
 
-    context = {
-        'admin_tournaments': admin_tournaments_page,
-        'player_tournaments': player_tournaments_page,
-    }
-    return render(request, 'tourney/my-tournaments.html', context)
+def find_tournaments_user_admins(user):
+    return order_tournaments_by_status(Tournament.objects.filter(
+        Q(owner=user) | Q(tournament_admins__user=user)).distinct())
+
+
+@login_required
+def my_tournaments(request):
+    return render(request, 'tourney/my-tournaments.html', {
+        'player_tournaments': find_tournaments_user_plays_in(
+            request.user).filter(is_closed=False)[:MY_TOURNAMENTS_PREVIEW_SIZE],
+        'admin_tournaments': find_tournaments_user_admins(
+            request.user).filter(is_closed=False)[:MY_TOURNAMENTS_PREVIEW_SIZE],
+    })
+
+
+def render_filtered_tournament_list(request, tournaments, title, table_template, empty_message):
+    search_query = request.GET.get('q', '').strip()
+    selected_status = request.GET.get('status', '')
+    if search_query:
+        tournaments = tournaments.filter(name__icontains=search_query)
+    if selected_status in TOURNAMENT_STATUS_FILTERS:
+        _label, status_condition = TOURNAMENT_STATUS_FILTERS[selected_status]
+        tournaments = tournaments.filter(status_condition)
+    else:
+        selected_status = ''
+
+    return render(request, 'tourney/tournament-list.html', {
+        'title': title,
+        'table_template': table_template,
+        'tournaments': Paginator(tournaments, TOURNAMENT_LIST_PAGE_SIZE).get_page(request.GET.get('page', 1)),
+        'search_query': search_query,
+        'selected_status': selected_status,
+        'status_choices': [(value, label) for value, (label, _condition) in TOURNAMENT_STATUS_FILTERS.items()],
+        'is_filtered': bool(search_query or selected_status),
+        'empty_message': empty_message,
+    })
+
+
+@login_required
+def tournaments_playing_in(request):
+    return render_filtered_tournament_list(
+        request, find_tournaments_user_plays_in(request.user),
+        title="Tournaments I'm Playing In",
+        table_template='tourney/partials/player-tournament-table.html',
+        empty_message="You're not registered for any tournaments.")
+
+
+@login_required
+def tournaments_administering(request):
+    return render_filtered_tournament_list(
+        request, find_tournaments_user_admins(request.user),
+        title='Tournaments I Admin',
+        table_template='tourney/partials/admin-tournament-table.html',
+        empty_message="You don't admin any tournaments yet.")
+
+
+MINIMUM_PLAYERS_FOR_A_ROUND = 2
 
 
 @login_required
@@ -367,7 +438,8 @@ def create_tournament(request):
                     main_max_players=form.cleaned_data['main_max_players'],
                     main_allow_ties=form.cleaned_data['main_allow_ties'],
                     main_score_reporting=form.cleaned_data['main_score_reporting'],
-                    main_round_length=form.cleaned_data['main_round_length']
+                    main_round_length=form.cleaned_data['main_round_length'],
+                    main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                 )
 
                 ranking_criteria = form.get_ranking_criteria_from_post(
@@ -427,6 +499,7 @@ def edit_tournament(request, tournament_code):
                     main_stage.are_ties_allowed = form.cleaned_data['main_allow_ties']
                     main_stage.report_full_scores = form.cleaned_data['main_score_reporting']
                     main_stage.round_length_in_minutes = form.cleaned_data['main_round_length']
+                    main_stage.drop_after_losses = form.cleaned_data['main_drop_after_losses']
 
                     ranking_criteria = form.get_ranking_criteria_from_post(
                         request.POST)
@@ -439,7 +512,8 @@ def edit_tournament(request, tournament_code):
                         main_pairing_strategy=form.cleaned_data['main_pairing_strategy'],
                         main_max_players=form.cleaned_data['main_max_players'],
                         main_allow_ties=form.cleaned_data['main_allow_ties'],
-                        main_score_reporting=form.cleaned_data['main_score_reporting']
+                        main_score_reporting=form.cleaned_data['main_score_reporting'],
+                        main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                     )
 
                     ranking_criteria = form.get_ranking_criteria_from_post(
@@ -627,6 +701,7 @@ def tournament_detail_matches(request, tournament_code):
     grouped_matches = []
     latest_round = None
     unmatched_players = []
+    missing_match_count = 0
 
     for stage in stages:
         stage_pods = list(stage.get_pods()) if stage.has_pods() else []
@@ -694,6 +769,9 @@ def tournament_detail_matches(request, tournament_code):
         if selected_pod:
             unmatched_players = unmatched_players.filter(pod=selected_pod)
 
+        if context['is_admin']:
+            missing_match_count = len(find_planned_missing_matches(current_stage))
+
     can_add_match = False
     can_report_result = False
     show_unmatched_players = True
@@ -715,7 +793,8 @@ def tournament_detail_matches(request, tournament_code):
                 current_stage, request.user)
 
         show_unmatched_players = not (
-            is_elimination_style or is_self_scheduled)
+            is_elimination_style or is_self_scheduled
+            or pairing_strategy.supports_missing_match_completion())
 
     unmatched_players_json = json.dumps([{
         'id': sp.id,
@@ -734,6 +813,7 @@ def tournament_detail_matches(request, tournament_code):
         'latest_round': latest_round,
         'unmatched_players': unmatched_players,
         'unmatched_players_json': unmatched_players_json,
+        'missing_match_count': missing_match_count,
         'player_report_opponents_json': player_report_opponents_json,
         'can_add_match': can_add_match,
         'can_report_result': can_report_result,
@@ -1188,29 +1268,49 @@ def render_session_report_panel(request, match):
     })
 
 
-def render_session_report_form(request, match, values, outcome, response_form, error_messages=()):
-    tournament = match.round.stage.tournament
-    stage = match.round.stage
-    reported_result = get_reported_result(match)
-    template_name = 'tourney/session-report-form.html'
-    if request.htmx:
-        template_name += '#form'
-    return render(request, template_name, {
+def build_report_fields_context(request, stage, response_form, error_messages):
+    tournament = stage.tournament
+    return {
         'tournament': tournament,
-        'match': match,
-        'session': match.trade_secrets_session,
-        'report_url': get_session_report_url(match),
-        'player_slots': build_player_slots(match, values),
         'shows_scores': does_stage_report_scores(stage),
         'allows_ties': stage.are_ties_allowed,
-        'is_tie_selected': values.is_tie,
-        'tie_winner_value': TIE_WINNER_VALUE,
-        'prefill_note': describe_prefill_source(match, outcome),
-        'reported_summary': describe_result(reported_result) if reported_result else '',
         'error_messages': error_messages,
         'is_admin': tournament.is_user_admin(request.user),
         'active_result_form': get_active_result_form(tournament),
         'response_form': response_form,
+    }
+
+
+def build_match_report_context(request, match, values, response_form, error_messages):
+    reported_result = get_reported_result(match)
+    return {
+        **build_report_fields_context(request, match.round.stage, response_form, error_messages),
+        'match': match,
+        'player_slots': build_player_slots(match, values),
+        'is_tie_selected': values.is_tie,
+        'tie_winner_value': TIE_WINNER_VALUE,
+        'reported_summary': describe_result(reported_result) if reported_result else '',
+    }
+
+
+def build_report_error_state(request, tournament, report_error):
+    response_form = report_error.response_form or build_result_response_form(
+        tournament, request.user, tournament.is_user_admin(request.user), request.POST)
+    error_messages = report_error.error_messages
+    if has_response_form_errors(response_form):
+        error_messages = [*error_messages, RESULT_FORM_INLINE_ERROR_MESSAGE]
+    return response_form, error_messages
+
+
+def render_session_report_form(request, match, values, outcome, response_form, error_messages=()):
+    template_name = 'tourney/session-report-form.html'
+    if request.htmx:
+        template_name += '#form'
+    return render(request, template_name, {
+        **build_match_report_context(request, match, values, response_form, error_messages),
+        'session': match.trade_secrets_session,
+        'report_url': get_session_report_url(match),
+        'prefill_note': describe_prefill_source(match, outcome),
     })
 
 
@@ -1237,11 +1337,7 @@ def session_report(request, tournament_code, match_id):
     try:
         report_paired_match_result(match, request.user, request.POST)
     except ReportError as report_error:
-        response_form = report_error.response_form or build_result_response_form(
-            tournament, request.user, is_admin, request.POST)
-        error_messages = report_error.error_messages
-        if has_response_form_errors(response_form):
-            error_messages = [*error_messages, RESULT_FORM_INLINE_ERROR_MESSAGE]
+        response_form, error_messages = build_report_error_state(request, tournament, report_error)
         response = render_session_report_form(
             request, match, parse_submitted_values(match, request.POST), outcome,
             response_form, error_messages)
@@ -1254,6 +1350,162 @@ def session_report(request, tournament_code, match_id):
     if request.htmx:
         return render_session_report_panel(request, get_session_linked_match(tournament_code, match_id))
     return HttpResponseRedirect(reverse('trade_secrets:session-detail', args=[match.trade_secrets_session.code]))
+
+
+def get_reportable_match(tournament_code, match_id):
+    return get_object_or_404(
+        Match.objects.select_related(
+            'round__stage__tournament', 'player_one__player__user', 'player_two__player__user',
+            'result__winner__player'),
+        id=match_id, round__stage__tournament__code=tournament_code)
+
+
+def redirect_to_matches_with_error(request, tournament, error_messages):
+    for error_message in error_messages:
+        messages.error(request, error_message)
+    return HttpResponseRedirect(get_matches_url(request, tournament))
+
+
+def render_match_report_page(request, match, values, response_form, error_messages=()):
+    tournament = match.round.stage.tournament
+    return render(request, 'tourney/report-match.html', {
+        **build_match_report_context(request, match, values, response_form, error_messages),
+        'is_locked': is_result_locked_for(match, tournament.is_user_admin(request.user)),
+        'locked_message': RESULT_LOCKED_MESSAGE,
+        'matches_url': get_matches_url(request, tournament),
+    })
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+def report_match_form(request, tournament_code, match_id):
+    match = get_reportable_match(tournament_code, match_id)
+    tournament = match.round.stage.tournament
+    is_admin = tournament.is_user_admin(request.user)
+    if not (is_admin or is_user_in_match(request.user, match)):
+        raise PermissionDenied
+    if match.is_bye():
+        return redirect_to_matches_with_error(request, tournament, [BYE_CANNOT_BE_REPORTED_MESSAGE])
+    if tournament.is_closed and not is_admin:
+        return redirect_to_matches_with_error(request, tournament, [TOURNAMENT_CLOSED_MESSAGE])
+
+    if request.method == 'GET':
+        reported_result = get_reported_result(match)
+        return render_match_report_page(
+            request, match,
+            get_reported_values(reported_result) if reported_result else ReportValues(),
+            build_saved_result_response_form(tournament, request.user, is_admin, match))
+
+    try:
+        outcome = report_paired_match_result(match, request.user, request.POST)
+    except ReportError as report_error:
+        if report_error.is_final:
+            return redirect_to_matches_with_error(request, tournament, report_error.error_messages)
+        response_form, error_messages = build_report_error_state(request, tournament, report_error)
+        return render_match_report_page(
+            request, match, parse_submitted_values(match, request.POST), response_form, error_messages)
+
+    messages.success(
+        request, f'Match result {"updated" if outcome.was_update else "reported"} successfully!')
+    return HttpResponseRedirect(get_matches_url(request, tournament))
+
+
+def find_report_entry_problem(tournament, stage, current_round, reporter, is_admin):
+    if not stage:
+        return NO_ACTIVE_STAGE_MESSAGE
+    if not current_round:
+        return NO_ACTIVE_ROUND_MESSAGE
+    if not reporter:
+        return NOT_A_STAGE_PARTICIPANT_MESSAGE
+    if tournament.is_closed and not is_admin:
+        return TOURNAMENT_CLOSED_MESSAGE
+    return None
+
+
+def redirect_to_match_report_form(match):
+    return HttpResponseRedirect(reverse(
+        'tourney:tourney-report-match-form', args=[match.round.stage.tournament.code, match.id]))
+
+
+def report_pending_match(request, tournament, stage, reporter):
+    pending_matches = find_pending_matches(stage, reporter)
+    if not pending_matches:
+        return redirect_to_matches_with_error(request, tournament, [NO_PENDING_MATCHES_MESSAGE])
+    if len(pending_matches) == 1:
+        return redirect_to_match_report_form(pending_matches[0])
+    return render(request, 'tourney/report-picker.html', {
+        'tournament': tournament,
+        'stage': stage,
+        'pending_matches': [
+            {'match': match, 'opponent': find_opponent_in(match, reporter)} for match in pending_matches
+        ],
+        'matches_url': get_matches_url(request, tournament),
+    })
+
+
+def render_self_scheduled_report_page(request, tournament, stage, current_round, reporter,
+                                      response_form, error_messages=()):
+    opponents = sorted(
+        find_available_opponents(stage, current_round, reporter),
+        key=lambda opponent: opponent.player.get_display_name().lower())
+    return render(request, 'tourney/report-self-scheduled.html', {
+        **build_report_fields_context(request, stage, response_form, error_messages),
+        'stage': stage,
+        'current_round': current_round,
+        'opponents': opponents,
+        'selected_opponent_id': request.POST.get('opponent', ''),
+        'player_slots': build_self_scheduled_slots(request.POST),
+        'is_tie_selected': request.POST.get('winner') == SELF_REPORTED_WINNER_TIE,
+        'tie_winner_value': SELF_REPORTED_WINNER_TIE,
+        'report_url': reverse('tourney:tourney-report', args=[tournament.code]),
+        'matches_url': get_matches_url(request, tournament),
+    })
+
+
+def report_self_scheduled_match(request, tournament, stage, current_round, reporter):
+    if request.method == 'GET':
+        if not find_available_opponents(stage, current_round, reporter):
+            return redirect_to_matches_with_error(request, tournament, [NO_OPPONENTS_MESSAGE])
+        return render_self_scheduled_report_page(
+            request, tournament, stage, current_round, reporter,
+            build_result_response_form(tournament, request.user, tournament.is_user_admin(request.user)))
+
+    try:
+        outcome = report_self_scheduled_match_result(tournament, request.user, request.POST)
+    except ReportError as report_error:
+        response_form, error_messages = build_report_error_state(request, tournament, report_error)
+        return render_self_scheduled_report_page(
+            request, tournament, stage, current_round, reporter, response_form, error_messages)
+
+    messages.success(
+        request, f'Match result submitted successfully! Winner: {describe_winner(outcome.result)}')
+    return HttpResponseRedirect(get_matches_url(request, tournament))
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+def report_entry(request, tournament_code):
+    tournament = get_object_or_404(Tournament, code=tournament_code)
+    stage = tournament.get_current_stage()
+    current_round = stage.get_current_round() if stage else None
+    reporter = stage.stage_players.filter(
+        player__user=request.user).select_related('player').first() if stage else None
+    entry_problem = find_report_entry_problem(
+        tournament, stage, current_round, reporter, tournament.is_user_admin(request.user))
+    if entry_problem:
+        return redirect_to_matches_with_error(request, tournament, [entry_problem])
+
+    pairing_strategy = stage.get_pairing_strategy()
+    if pairing_strategy.is_self_scheduled():
+        return report_self_scheduled_match(request, tournament, stage, current_round, reporter)
+    if request.method != 'GET':
+        return HttpResponseNotAllowed(['GET'])
+    if pairing_strategy.lets_players_report_any_pending_match():
+        return report_pending_match(request, tournament, stage, reporter)
+    current_round_match = find_current_round_match(current_round, reporter)
+    if current_round_match is None:
+        return redirect_to_matches_with_error(request, tournament, [NO_MATCH_MESSAGE])
+    return redirect_to_match_report_form(current_round_match)
 
 
 @login_required
@@ -1300,6 +1552,15 @@ def create_round(request, tournament_code):
     pairing_strategy = get_pairing_strategy(current_stage.pairing_strategy)
 
     with transaction.atomic():
+        stage_players_at_loss_limit = current_stage.find_active_stage_players_at_loss_limit()
+        remaining_player_count = (
+            current_stage.get_active_stage_players().count() - len(stage_players_at_loss_limit))
+        if stage_players_at_loss_limit and remaining_player_count < MINIMUM_PLAYERS_FOR_A_ROUND:
+            messages.error(request, describe_loss_limit_refusal(current_stage))
+            return redirect_to(request, get_matches_url(request, tournament))
+        dropped_players = drop_players_at_loss_limit(
+            current_stage, stage_players_at_loss_limit, request.user)
+
         next_order = (current_stage.rounds.aggregate(
             models.Max('order'))['order__max'] or 0) + 1
         new_round = Round.objects.create(
@@ -1322,8 +1583,92 @@ def create_round(request, tournament_code):
         )
 
     messages.success(
-        request, f'Round {next_order} created successfully in {current_stage.name}!')
+        request,
+        f'Round {next_order} created successfully in {current_stage.name}!'
+        + describe_loss_limit_drops(current_stage, dropped_players))
 
+    return redirect_to(request, get_matches_url(request, tournament))
+
+
+def describe_loss_count(loss_count):
+    return f'{loss_count} loss{pluralize_es(loss_count)}'
+
+
+def describe_loss_limit_refusal(stage):
+    return (
+        f'Dropping players with {describe_loss_count(stage.drop_after_losses)} or more would leave '
+        'fewer than two players, so the round was not created and nobody was dropped.')
+
+
+def describe_loss_limit_drops(stage, dropped_players):
+    if not dropped_players:
+        return ''
+    dropped_names = ', '.join(player.get_display_name() for player in dropped_players)
+    return f' Dropped with {describe_loss_count(stage.drop_after_losses)} or more: {dropped_names}.'
+
+
+def drop_players_at_loss_limit(stage, stage_players_at_loss_limit, user):
+    dropped_players = [stage_player.player for stage_player in stage_players_at_loss_limit]
+    for player in dropped_players:
+        player.status = Player.PlayerStatus.DROPPED
+        player.save()
+        TournamentActionLog.objects.create(
+            tournament=stage.tournament,
+            user=user,
+            action_type=TournamentActionLog.ActionType.DROP_PLAYER,
+            description=(
+                f'Dropped player {player.get_display_name()} automatically with '
+                f'{describe_loss_count(stage.drop_after_losses)} or more in {stage.name}')
+        )
+    return dropped_players
+
+
+def render_missing_matches_dialog(request, tournament, current_stage, error_message=None):
+    planned_matches = find_planned_missing_matches(current_stage)
+    return render(request, 'tourney/partials/missing-matches-dialog.html', {
+        'tournament': tournament,
+        'pod_groups': group_planned_matches_by_pod(planned_matches),
+        'has_pods': current_stage is not None and current_stage.has_pods(),
+        'field_name': MISSING_MATCH_FIELD_NAME,
+        'placement_description': (
+            current_stage.get_pairing_strategy().missing_match_placement_description if planned_matches else ''),
+        'error_message': error_message,
+    })
+
+
+def describe_missing_matches_outcome(created_count, skipped_count):
+    outcome = f'Added {created_count} missing match{pluralize_es(created_count)}.'
+    if skipped_count:
+        outcome += f' Skipped {skipped_count} that changed since the list was opened.'
+    return outcome
+
+
+def pluralize_es(count):
+    return '' if count == 1 else 'es'
+
+
+@login_required
+@require_http_methods(['GET', 'POST'])
+@is_tournament_admin
+def missing_matches(request, tournament_code):
+    tournament = get_object_or_404(Tournament, code=tournament_code)
+    current_stage = tournament.get_current_stage()
+
+    if request.method == 'GET':
+        return render_missing_matches_dialog(request, tournament, current_stage)
+
+    selected_keys = request.POST.getlist(MISSING_MATCH_FIELD_NAME)
+    if not selected_keys:
+        response = render_missing_matches_dialog(
+            request, tournament, current_stage, error_message='Select at least one match to add.')
+        return reswap(retarget(response, '#dialog'), 'innerHTML')
+
+    created_count, skipped_count = create_selected_missing_matches(
+        current_stage, selected_keys, request.user)
+    if created_count:
+        messages.success(request, describe_missing_matches_outcome(created_count, skipped_count))
+    else:
+        messages.error(request, 'The selected matches changed since the list was opened. Nothing was added.')
     return redirect_to(request, get_matches_url(request, tournament))
 
 
@@ -2188,7 +2533,8 @@ def copy_tournament(request, tournament_code):
                     main_max_players=form.cleaned_data['main_max_players'],
                     main_allow_ties=form.cleaned_data['main_allow_ties'],
                     main_score_reporting=form.cleaned_data['main_score_reporting'],
-                    main_round_length=form.cleaned_data['main_round_length']
+                    main_round_length=form.cleaned_data['main_round_length'],
+                    main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                 )
 
                 source_main_stage = source_tournament.stages.filter(
@@ -2263,6 +2609,7 @@ def copy_tournament(request, tournament_code):
                 'main_allow_ties': source_main_stage.are_ties_allowed,
                 'main_score_reporting': source_main_stage.report_full_scores,
                 'main_round_length': source_main_stage.round_length_in_minutes,
+                'main_drop_after_losses': source_main_stage.drop_after_losses,
             })
 
         source_playoff_stage = source_tournament.stages.filter(order=2).first()
@@ -2472,7 +2819,8 @@ def create_tournament_from_event(request, event_id):
                     main_max_players=form.cleaned_data['main_max_players'],
                     main_allow_ties=form.cleaned_data['main_allow_ties'],
                     main_score_reporting=form.cleaned_data['main_score_reporting'],
-                    main_round_length=form.cleaned_data['main_round_length']
+                    main_round_length=form.cleaned_data['main_round_length'],
+                    main_drop_after_losses=form.cleaned_data['main_drop_after_losses']
                 )
 
                 ranking_criteria = form.get_ranking_criteria_from_post(

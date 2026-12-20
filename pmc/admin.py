@@ -347,22 +347,23 @@ class BoxLeagueAdmin(admin.ModelAdmin):
 
 
 class BoxLeagueSessionAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('league', 'number', 'status', 'box_count', 'starts_on', 'ends_on')
+    list_display = ('league', 'number', 'status', 'starts_on', 'ends_on')
     list_filter = ('status',)
     search_fields = ['league__name']
 
 
 class BoxLeagueMemberAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('league', 'member', 'joined_on', 'is_leaving_after_session')
+    list_display = ('league', 'member', 'joined_on')
     search_fields = ['league__name', 'member__user__username']
 
 
 class BoxAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('session', 'level', 'ordinal')
+    list_display = ('session', 'tier', 'name', 'ordinal')
+    list_select_related = ('session__league', 'tier__session__league')
 
 
 class BoxAssignmentAdmin(ReadOnlyAdminMixin, admin.ModelAdmin):
-    list_display = ('session', 'box', 'member')
+    list_display = ('session', 'box', 'member', 'dropped_on')
     search_fields = ['member__user__username']
 
 

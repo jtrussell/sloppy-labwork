@@ -1,0 +1,28 @@
+<div class="table-scroll">
+<table class="tournament-table">
+    <thead>
+        <tr>
+            <th>Tournament</th>
+            <th>Pending Matches</th>
+            <th class="tournament-table__created">Created</th>
+            <th>Status</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for tournament in tournaments %}
+        <tr>
+            <td>
+                <a href="{% url 'tourney:tourney-detail-home' tournament.code %}">{{ tournament.name }}</a>
+            </td>
+            <td>
+                {% if tournament.pending_match_count %}
+                    <span class="badge badge--warning">{{ tournament.pending_match_count }} pending</span>
+                {% endif %}
+            </td>
+            <td class="tournament-table__created">{{ tournament.created_on|date:"M d, Y" }}</td>
+            <td>{% include "tourney/partials/tournament-status-badge.html" %}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+</div>

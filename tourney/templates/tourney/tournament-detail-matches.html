@@ -11,6 +11,23 @@
     {% else %}
         {% include 'tourney/partials/pod-switcher.html' %}
 
+        {% if missing_match_count %}
+            <section>
+                <div class="callout callout--info">
+                    <p class="callout__title">The round robin is missing matches</p>
+                    <p>{{ missing_match_count }} match{{ missing_match_count|pluralize:"es" }} {{ missing_match_count|pluralize:"is,are" }} needed for everyone to play everyone in their {% if current_stage_has_pods %}pod{% else %}stage{% endif %}, usually after a late entry.</p>
+                    <div class="cluster">
+                        <button type="button"
+                                class="button sm-w100"
+                                hx-get="{% url 'tourney:tourney-missing-matches' tournament.code %}"
+                                hx-target="#dialog">
+                            Review missing matches
+                        </button>
+                    </div>
+                </div>
+            </section>
+        {% endif %}
+
         {% if grouped_matches %}
             {% for stage_group in grouped_matches %}
                 <section>
@@ -63,7 +80,6 @@
                 </section>
             {% endfor %}
 
-            {% comment %} Show unmatched players for the latest round if any and if strategy allows {% endcomment %}
             {% if unmatched_players and show_unmatched_players %}
                 <section class="unmatched-players-section">
                     <div class="stack stack--sm">

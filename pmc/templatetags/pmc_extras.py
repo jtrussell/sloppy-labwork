@@ -10,6 +10,8 @@ from django.template.defaultfilters import stringfilter
 from django.template.loader import render_to_string
 from django.utils.formats import date_format
 from django.utils.safestring import mark_safe
+from django.urls import reverse
+from ..ladder_notifications import keychain_url
 from ..models import AchievementTier, PinnedAward
 from django.utils.translation import gettext_lazy as _
 
@@ -117,6 +119,15 @@ def preserved_query(context, page_param='page'):
     query.pop(page_param, None)
     encoded_query = query.urlencode()
     return f'&{encoded_query}' if encoded_query else ''
+
+
+@register.simple_tag
+def keychain_box_match_result_url(box_match):
+    league = box_match.box.session.league
+    url_kwargs = {'slug': league.playgroup.slug, 'league_id': league.pk, 'box_match_id': box_match.pk}
+    return (
+        keychain_url('pmc-pg-box-league-match-result', **url_kwargs)
+        or reverse('pmc-pg-box-league-match-result', kwargs=url_kwargs))
 
 
 @register.filter

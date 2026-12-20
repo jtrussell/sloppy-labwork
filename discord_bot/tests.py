@@ -16,7 +16,6 @@ from .responses import (
     MESSAGE_FLAG_EPHEMERAL,
     RESPONSE_TYPE_PONG,
     RESPONSE_TYPE_CHANNEL_MESSAGE,
-    RESPONSE_TYPE_UPDATE_MESSAGE,
     RESPONSE_TYPE_AUTOCOMPLETE_RESULT,
     RESPONSE_TYPE_MODAL,
 )
@@ -207,11 +206,6 @@ class LineupCommandTest(TestCase):
             lineup=self.private_lineup, name='v1', sort_order=1)
         self.latest_version = LineupVersion.objects.create(
             lineup=self.private_lineup, name='v2', sort_order=2)
-        deck_set = Set.objects.create(
-            id=341, name='Call of the Archons', short_name='CotA', src='https://example.com/cota.png')
-        deck = Deck.objects.create(
-            id='00000000-0000-0000-0000-000000000001', name='The Deck', set=deck_set)
-        LineupVersionDeck.objects.create(version=self.latest_version, deck=deck)
 
         self.public_lineup = Lineup.objects.create(
             owner=self.owner, name='Open Lineup', visibility=Lineup.Visibility.PUBLIC)
@@ -220,6 +214,11 @@ class LineupCommandTest(TestCase):
         self.hidden_public_version = LineupVersion.objects.create(
             lineup=self.public_lineup, name='Secret', sort_order=2,
             visibility_override=LineupVersion.Visibility.UNLISTED)
+        deck_set = Set.objects.create(
+            id=341, name='Call of the Archons', short_name='CotA', src='https://example.com/cota.png')
+        deck = Deck.objects.create(
+            id='00000000-0000-0000-0000-000000000001', name='The Deck', set=deck_set)
+        LineupVersionDeck.objects.create(version=self.public_version, deck=deck)
 
     def show(self, options, user_id='42'):
         return dispatch(Interaction(lineup_payload('show', options, user_id)))
@@ -242,27 +241,34 @@ class LineupCommandTest(TestCase):
         response = dispatch(Interaction(lineup_payload('list', user_id='99')))
         self.assertIn('/lineups/new/', response['data']['content'])
 
-    def test_show_defaults_to_latest_version_with_version_select(self):
-        response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}])
+    def test_show_posts_lineup_in_channel_for_everyone(self):
+        response = self.show([
+            {'name': 'lineup', 'value': self.public_lineup.code},
+            {'name': 'version', 'value': self.public_version.code},
+        ])
         embed = response['data']['embeds'][0]
-        self.assertEqual(embed['title'], 'Vault Tour — v2')
+        self.assertEqual(embed['title'], 'Open Lineup — Only')
         self.assertIn(
             '1. **The Deck** · CotA · '
             '[DoK](https://decksofkeyforge.com/decks/00000000-0000-0000-0000-000000000001) · '
             '[MV](https://www.keyforgegame.com/deck-details/00000000-0000-0000-0000-000000000001)',
             embed['description'])
-        self.assertEqual(response['data']['flags'], MESSAGE_FLAG_EPHEMERAL)
-        select = response['data']['components'][0]['components'][0]
-        self.assertEqual(select['custom_id'], lineup.VERSION_SELECT_CUSTOM_ID)
-        self.assertEqual([option['value'] for option in select['options']],
-                         [self.latest_version.code, self.older_version.code])
+        self.assertNotIn('flags', response['data'])
+        self.assertEqual(response['data']['components'], [])
+
+    def test_show_defaults_to_latest_shareable_version(self):
+        self.older_version.visibility_override = LineupVersion.Visibility.PUBLIC
+        self.older_version.save()
+        response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}])
+        self.assertEqual(response['data']['embeds'][0]['title'], 'Vault Tour — v1')
+        self.assertNotIn('flags', response['data'])
 
     def test_show_accepts_own_lineup_and_version_by_name(self):
         response = self.show([
-            {'name': 'lineup', 'value': 'vault tour'},
-            {'name': 'version', 'value': 'V1'},
+            {'name': 'lineup', 'value': 'open lineup'},
+            {'name': 'version', 'value': 'ONLY'},
         ])
-        self.assertEqual(response['data']['embeds'][0]['title'], 'Vault Tour — v1')
+        self.assertEqual(response['data']['embeds'][0]['title'], 'Open Lineup — Only')
 
     def test_show_hides_private_lineup_from_others(self):
         response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}], user_id='99')
@@ -272,23 +278,19 @@ class LineupCommandTest(TestCase):
         response = self.show([{'name': 'lineup', 'value': self.public_lineup.code}], user_id='7')
         embed = response['data']['embeds'][0]
         self.assertEqual(embed['title'], 'Open Lineup — Only')
-        self.assertEqual(response['data']['components'], [])
+        self.assertNotIn('flags', response['data'])
 
-    def test_post_in_channel_refuses_private_lineup(self):
+    def test_show_refuses_own_private_lineup(self):
+        response = self.show([{'name': 'lineup', 'value': self.private_lineup.code}])
+        self.assertEqual(response['data']['content'], lineup.PRIVATE_LINEUP_MESSAGE)
+        self.assertEqual(response['data']['flags'], MESSAGE_FLAG_EPHEMERAL)
+
+    def test_show_refuses_requested_private_version(self):
         response = self.show([
             {'name': 'lineup', 'value': self.private_lineup.code},
-            {'name': 'post-in-channel', 'value': True},
+            {'name': 'version', 'value': self.latest_version.code},
         ])
         self.assertEqual(response['data']['content'], lineup.PRIVATE_LINEUP_MESSAGE)
-
-    def test_post_in_channel_posts_public_lineup_without_components(self):
-        response = self.show([
-            {'name': 'lineup', 'value': self.public_lineup.code},
-            {'name': 'version', 'value': self.public_version.code},
-            {'name': 'post-in-channel', 'value': True},
-        ])
-        self.assertNotIn('flags', response['data'])
-        self.assertEqual(response['data']['components'], [])
 
     def test_lineup_autocomplete_suggests_only_own_lineups(self):
         Lineup.objects.create(owner=self.stranger, name='Vault Rival')
@@ -305,17 +307,6 @@ class LineupCommandTest(TestCase):
             {'name': 'version', 'type': 3, 'value': '', 'focused': True},
         ], user_id='99')))
         self.assertEqual([c['value'] for c in response['data']['choices']], [self.public_version.code])
-
-    def test_version_select_updates_message(self):
-        response = dispatch(Interaction(component_payload(
-            lineup.VERSION_SELECT_CUSTOM_ID, [self.older_version.code])))
-        self.assertEqual(response['type'], RESPONSE_TYPE_UPDATE_MESSAGE)
-        self.assertEqual(response['data']['embeds'][0]['title'], 'Vault Tour — v1')
-
-    def test_version_select_rejects_versions_the_user_cannot_view(self):
-        response = dispatch(Interaction(component_payload(
-            lineup.VERSION_SELECT_CUSTOM_ID, [self.older_version.code], user_id='99')))
-        self.assertEqual(response['data']['content'], lineup.VERSION_NOT_FOUND_MESSAGE)
 
 
 class HelpCommandTest(SimpleTestCase):
@@ -335,7 +326,7 @@ class HelpCommandTest(SimpleTestCase):
         self.assertEqual(embed['title'], '/lineup')
         self.assertIn('`/lineup list`', embed['description'])
         self.assertIn(
-            '`/lineup show lineup:<text> [version:<text>] [post-in-channel:<true/false>]`',
+            '`/lineup show lineup:<text> [version:<text>]`',
             embed['description'])
         self.assertIn(lineup.HELP_TEXT, embed['description'])
 
@@ -537,7 +528,18 @@ class TourneyReportCommandTest(TestCase):
         response = self.report()
         self.assertEqual(response['data']['content'], tourney.TOO_BIG_FOR_DISCORD_MESSAGE)
         link_button = response['data']['components'][0]['components'][0]
-        self.assertIn(self.tournament.code, link_button['url'])
+        self.assertTrue(link_button['url'].endswith(reverse('tourney:tourney-report', args=[self.tournament.code])))
+
+    def test_round_robin_form_too_big_for_a_modal_links_to_the_report_page(self):
+        self.use_round_robin_with_matches_across_rounds()
+        self.add_result_form(
+            ('Your deck', GhostformQuestion.AnswerType.DECK_LINK, {}),
+            ('Notes', GhostformQuestion.AnswerType.TEXT, {}),
+        )
+        response = self.report()
+        self.assertEqual(response['data']['content'], tourney.TOO_BIG_FOR_DISCORD_MESSAGE)
+        link_button = response['data']['components'][0]['components'][0]
+        self.assertTrue(link_button['url'].endswith(reverse('tourney:tourney-report', args=[self.tournament.code])))
 
     def test_self_scheduled_report_lists_pod_mates_and_posts_pod(self):
         self.stage.pairing_strategy = 'round_robin'
@@ -561,6 +563,72 @@ class TourneyReportCommandTest(TestCase):
         ])
         self.assertEqual(
             posted['data']['content'], '**Spring Open** · Swiss · Round 2 · North — Comet beat Anvil 3–1')
+
+    def use_round_robin_with_matches_across_rounds(self):
+        self.stage.pairing_strategy = 'round_robin_scheduled'
+        self.stage.save()
+        second_round = Round.objects.create(stage=self.stage, order=2)
+        self.second_round_match = Match.objects.create(
+            round=second_round, player_one=self.comet, player_two=self.anvil)
+        third_round = Round.objects.create(stage=self.stage, order=3)
+        self.others_match = Match.objects.create(
+            round=third_round, player_one=self.beacon, player_two=self.comet)
+
+    def test_round_robin_report_lists_pending_matches_from_every_round(self):
+        self.use_round_robin_with_matches_across_rounds()
+
+        response = self.report()
+
+        self.assertEqual(response['data']['custom_id'], f'tourney:report-pending:{self.tournament.code}')
+        self.assertEqual(self.modal_custom_ids(response), ['match', 'winner', 'my_score', 'their_score'])
+        match_options = response['data']['components'][0]['component']['options']
+        self.assertEqual(
+            [(option['label'], option['value']) for option in match_options],
+            [('Beacon · Round 1', str(self.match.id)), ('Comet · Round 2', str(self.second_round_match.id))])
+
+    def test_round_robin_with_one_pending_match_opens_its_report_directly(self):
+        self.use_round_robin_with_matches_across_rounds()
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+
+        response = self.report()
+
+        self.assertEqual(response['data']['custom_id'], f'tourney:report-match:{self.second_round_match.id}')
+
+    def test_round_robin_without_pending_matches_is_told_so(self):
+        self.use_round_robin_with_matches_across_rounds()
+        MatchResult.objects.create(match=self.match, winner=self.anvil)
+        MatchResult.objects.create(match=self.second_round_match, winner=self.anvil)
+
+        response = self.report()
+
+        self.assertEqual(response['data']['content'], tourney.NO_PENDING_MATCHES_MESSAGE)
+
+    def test_round_robin_submission_saves_chosen_match_from_reporters_seat(self):
+        self.use_round_robin_with_matches_across_rounds()
+
+        posted = self.submit(f'tourney:report-pending:{self.tournament.code}', [
+            labelled('match', values=[str(self.second_round_match.id)]),
+            labelled('winner', value='me'),
+            labelled('my_score', value='3'),
+            labelled('their_score', value='1'),
+        ])
+
+        result = MatchResult.objects.get(match=self.second_round_match)
+        self.assertEqual(result.winner, self.anvil)
+        self.assertEqual((result.player_one_score, result.player_two_score), (1, 3))
+        self.assertFalse(MatchResult.objects.filter(match=self.match).exists())
+        self.assertEqual(posted['data']['content'], '**Spring Open** · Swiss · Round 2 — Anvil beat Comet 3–1')
+
+    def test_round_robin_submission_for_someone_elses_match_is_refused(self):
+        self.use_round_robin_with_matches_across_rounds()
+
+        response = self.submit(f'tourney:report-pending:{self.tournament.code}', [
+            labelled('match', values=[str(self.others_match.id)]),
+            labelled('winner', value='me'),
+        ])
+
+        self.assertEqual(response['data']['content'], tourney.NOT_ALLOWED_MESSAGE)
+        self.assertFalse(MatchResult.objects.filter(match=self.others_match).exists())
 
 
 class LadderCommandTest(TestCase):

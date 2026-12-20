@@ -5,10 +5,14 @@ from trade_secrets.engine import opponent_of
 
 from .match_sessions import get_player_one_seat
 from .models import Stage
-from .reporting import can_user_edit_match, describe_winner, is_result_locked_for
+from .reporting import (
+    SELF_REPORTED_WINNER_ME, SELF_REPORTED_WINNER_THEM, can_user_edit_match, describe_winner, is_result_locked_for
+)
 
 
 TIE_WINNER_VALUE = ''
+SELF_REPORTED_SLOT_NAME = 'You'
+SELF_REPORTED_OPPONENT_SLOT_NAME = 'Your opponent'
 SCORE_SEPARATOR = '–'
 
 
@@ -189,10 +193,6 @@ def describe_prefill_source(match, outcome):
 
 
 def parse_submitted_values(match, submitted_data):
-    def parse_score(field_name):
-        raw_score = submitted_data.get(field_name, '')
-        return int(raw_score) if raw_score.isdigit() else None
-
     raw_winner = submitted_data.get('winner')
     winner_id = int(raw_winner) if raw_winner and raw_winner.isdigit() else None
     if winner_id not in (match.player_one_id, match.player_two_id):
@@ -200,8 +200,8 @@ def parse_submitted_values(match, submitted_data):
     return ReportValues(
         winner_id=winner_id,
         is_tie=raw_winner == TIE_WINNER_VALUE,
-        player_one_score=parse_score('player_one_score'),
-        player_two_score=parse_score('player_two_score'),
+        player_one_score=parse_submitted_score(submitted_data, 'player_one_score'),
+        player_two_score=parse_submitted_score(submitted_data, 'player_two_score'),
     )
 
 
@@ -210,12 +210,37 @@ def build_player_slots(match, values):
         {
             'stage_player': stage_player,
             'name': stage_player.player.get_display_name(),
+            'winner_value': stage_player.id,
             'is_winner': values.winner_id == stage_player.id,
             'score_field_name': score_field_name,
+            'score_label': f'{stage_player.player.get_display_name()} score',
             'score': score,
         }
         for stage_player, score_field_name, score in (
             (match.player_one, 'player_one_score', values.player_one_score),
             (match.player_two, 'player_two_score', values.player_two_score),
+        )
+    ]
+
+
+def parse_submitted_score(submitted_data, field_name):
+    raw_score = submitted_data.get(field_name, '')
+    return int(raw_score) if raw_score.isdigit() else None
+
+
+def build_self_scheduled_slots(submitted_data):
+    submitted_winner = submitted_data.get('winner')
+    return [
+        {
+            'name': name,
+            'winner_value': winner_value,
+            'is_winner': submitted_winner == winner_value,
+            'score_field_name': score_field_name,
+            'score_label': score_label,
+            'score': parse_submitted_score(submitted_data, score_field_name),
+        }
+        for name, winner_value, score_field_name, score_label in (
+            (SELF_REPORTED_SLOT_NAME, SELF_REPORTED_WINNER_ME, 'my_score', 'Your score'),
+            (SELF_REPORTED_OPPONENT_SLOT_NAME, SELF_REPORTED_WINNER_THEM, 'their_score', 'Your opponent\'s score'),
         )
     ]

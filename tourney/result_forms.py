@@ -22,8 +22,8 @@ def get_result_context_key(match_id):
     return f'tourney-match:{match_id}'
 
 
-def get_stage_player_display_name(stage_player):
-    return stage_player.player.get_display_name() if stage_player else ''
+def get_stage_player_export_name(stage_player):
+    return stage_player.player.get_export_name() if stage_player else ''
 
 
 def build_result_context(result):
@@ -31,14 +31,17 @@ def build_result_context(result):
     round_obj = match.round
     stage = round_obj.stage
     tournament = stage.tournament
+    pod = match.player_one.pod
+    pod_context = [('Pod', pod.name)] if pod else []
     return [
         ('Tournament', tournament.name),
         ('Tournament code', tournament.code),
         ('Stage', stage.name),
         ('Round', round_obj.order),
-        ('Player one', get_stage_player_display_name(match.player_one)),
-        ('Player two', get_stage_player_display_name(match.player_two) or 'Bye'),
-        ('Winner', get_stage_player_display_name(result.winner) or 'Tie'),
+        *pod_context,
+        ('Player one', get_stage_player_export_name(match.player_one)),
+        ('Player two', get_stage_player_export_name(match.player_two) or 'Bye'),
+        ('Winner', get_stage_player_export_name(result.winner) or 'Tie'),
         ('Player one score', result.player_one_score),
         ('Player two score', result.player_two_score),
         ('Result recorded at', timezone.localtime(result.updated_on).strftime('%Y-%m-%d %H:%M:%S')),

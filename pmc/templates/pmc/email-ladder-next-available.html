@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+  <head></head>
+  <body>
+    <p>Hi {{ challenge.challenger }}!</p>
+    <p>
+      You (#{{ challenger_rank }}) were in line for the next available challenge
+      on {{ challenge.ladder.name }} in {{ challenge.ladder.playgroup.name }}.
+      You've been matched against {{ challenge.defender }} (#{{ defender_rank }}).
+    </p>
+    <p>
+      Play your game and record the result by {{ challenge.respond_by|date:"DATE_FORMAT" }}.
+      If no result is recorded by then, you win by forfeit.
+      {% if ladder_url %}<a href="{{ ladder_url }}">View the ladder</a>.{% endif %}
+    </p>
+    <p>
+      You're receiving this because you asked to be emailed about challenges on this ladder.
+      You can turn this off from the ladder page.
+    </p>
+    <p>
+      Regards,<br />
+      The KeyChain Team
+    </p>
+  </body>
+</html>

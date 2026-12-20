@@ -1,3 +1,4 @@
+import secrets
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -264,7 +265,14 @@ class Session(models.Model):
             revealed_step_count,
             self.revealed_picks(),
             self.winners_by_order(),
+            self.drawn_matchup_by_sample_order(),
         )
+
+    def drawn_matchup_by_sample_order(self):
+        return dict(self.matchup_samples.values_list('step__order', 'matchup__order'))
+
+    def undrawn_matchup_orders(self):
+        return self.build_engine_state().undrawn_matchup_orders
 
     def revealed_picks(self):
         picks = {}
@@ -389,6 +397,8 @@ class Session(models.Model):
     def is_revealed_game(self, step_order):
         if step_order >= self.revealed_step_count or step_order in self.banned_matchup_orders():
             return False
+        if step_order in self.undrawn_matchup_orders():
+            return False
         step_specs = self.template.step_specs
         if step_order >= len(step_specs) or not step_specs[step_order].is_play:
             return False
@@ -477,7 +487,16 @@ class Session(models.Model):
 
     def unreveal_from(self, step_order):
         self.submissions.filter(step__order__gte=step_order).delete()
+        self.matchup_samples.filter(step__order__gte=step_order).delete()
         self.revealed_step_count = step_order
+
+    def draw_matchup(self, state, step):
+        candidate_orders = engine.remaining_matchup_orders(state)
+        if not candidate_orders:
+            return
+        MatchupSample.objects.update_or_create(
+            session=self, step=self.step_at(step.order),
+            defaults={'matchup': self.step_at(secrets.choice(candidate_orders))})
 
     def discard_invalid_pending_picks(self):
         state = self.build_engine_state()
@@ -507,6 +526,8 @@ class Session(models.Model):
             self.lock_in_forced_picks(state, step, submitted_seats)
             if not set(seats_to_wait_for) <= submitted_seats:
                 return
+            if step.is_sample:
+                self.draw_matchup(state, step)
             self.revealed_step_count = step.order + 1
 
 
@@ -555,6 +576,22 @@ class StepSubmission(models.Model):
         if self.step.action == Action.BAN_MATCHUP:
             return tuple(matchup.order for matchup in self.matchups.all())
         return tuple(deck.id for deck in self.decks.all())
+
+
+class MatchupSample(models.Model):
+    session = models.ForeignKey(Session, on_delete=models.CASCADE, related_name='matchup_samples')
+    step = models.ForeignKey(TemplateStep, on_delete=models.RESTRICT, related_name='matchup_samples')
+    matchup = models.ForeignKey(TemplateStep, on_delete=models.RESTRICT, related_name='+')
+    created_on = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['session', 'step'], name='trade_secrets_unique_session_step_sample'),
+        ]
+
+    def __str__(self):
+        return f'{self.session.code} step {self.step.order + 1}: drew step {self.matchup.order + 1}'
 
 
 class PlayResult(models.Model):

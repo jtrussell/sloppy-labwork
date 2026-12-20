@@ -9,6 +9,7 @@ MAXIMUM_DECKS_PER_PLAYER = 12
 MAXIMUM_STEP_QUANTITY = 12
 MINIMUM_MATCHUPS_FOR_BAN = 3
 MATCHUPS_REMOVED_BY_SEPARATE_BANS = 2
+MATCHUPS_LEFT_BY_SAMPLE = 1
 
 
 class Action(TextChoices):
@@ -18,6 +19,7 @@ class Action(TextChoices):
     STEAL = 'steal', _('Steal')
     PLAY = 'play', _('Play')
     BAN_MATCHUP = 'ban_matchup', _('Ban matchup')
+    SAMPLE = 'sample', _('Sample')
 
 
 class PlayedDeckRule(TextChoices):
@@ -84,6 +86,14 @@ class StepSpec:
     def is_matchup_ban(self):
         return self.action == Action.BAN_MATCHUP
 
+    @property
+    def is_sample(self):
+        return self.action == Action.SAMPLE
+
+    @property
+    def settles_matchups(self):
+        return self.is_matchup_ban or self.is_sample
+
 
 @dataclass(frozen=True)
 class PoolDeck:
@@ -123,6 +133,12 @@ class DeckState:
 class RevealedStep:
     step: StepSpec
     picks_by_seat: dict
+    drawn_matchup_order: int = None
+    sample_candidate_orders: tuple = ()
+
+    @property
+    def was_only_candidate(self):
+        return len(self.sample_candidate_orders) == 1
 
 
 @dataclass
@@ -133,6 +149,8 @@ class GameState:
     winners: dict
     history: list
     banned_matchup_orders: set = field(default_factory=set)
+    undrawn_matchup_orders: set = field(default_factory=set)
+    drawn_matchup_by_sample_order: dict = field(default_factory=dict)
 
     @property
     def current_step(self):
@@ -209,12 +227,12 @@ def play_steps(steps):
 
 
 def is_matchup(steps, step):
-    return step.is_play and any(other.is_matchup_ban and other.order > step.order for other in steps)
+    return step.is_play and any(other.settles_matchups and other.order > step.order for other in steps)
 
 
 def is_awaiting_matchup_ban(steps, step, revealed_count):
     return any(
-        other.is_matchup_ban and other.order > step.order and other.order >= revealed_count
+        other.settles_matchups and other.order > step.order and other.order >= revealed_count
         for other in steps)
 
 
@@ -232,7 +250,7 @@ def game_label(steps, step):
     return str(_('Game {number}').format(number=number))
 
 
-def replay(steps, pool_decks, revealed_count, revealed_picks, winners):
+def replay(steps, pool_decks, revealed_count, revealed_picks, winners, drawn_matchup_by_sample_order=None):
     state = GameState(
         steps=tuple(steps),
         decks={
@@ -245,6 +263,7 @@ def replay(steps, pool_decks, revealed_count, revealed_picks, winners):
         revealed_count=0,
         winners=dict(winners),
         history=[],
+        drawn_matchup_by_sample_order=dict(drawn_matchup_by_sample_order or {}),
     )
     for step in state.steps[:revealed_count]:
         resolve_step(state, step, revealed_picks.get(step.order, {}))
@@ -273,8 +292,21 @@ def resolve_step(state, step, picks_by_seat):
                 record_play(state, step, seat, state.decks[deck_id])
     elif step.action == Action.BAN_MATCHUP:
         state.banned_matchup_orders.update(all_picked_ids(normalized_picks))
-    state.history.append(RevealedStep(step=step, picks_by_seat=normalized_picks))
+    revealed = RevealedStep(step=step, picks_by_seat=normalized_picks)
+    if step.is_sample:
+        resolve_sample(state, revealed)
+    state.history.append(revealed)
     state.revealed_count += 1
+
+
+def resolve_sample(state, revealed):
+    candidate_orders = remaining_matchup_orders(state)
+    drawn_order = state.drawn_matchup_by_sample_order.get(revealed.step.order)
+    revealed.sample_candidate_orders = tuple(candidate_orders)
+    if drawn_order not in candidate_orders:
+        return
+    revealed.drawn_matchup_order = drawn_order
+    state.undrawn_matchup_orders.update(order for order in candidate_orders if order != drawn_order)
 
 
 def all_picked_ids(picks_by_seat):
@@ -300,7 +332,7 @@ def choices_for(state, step, seat):
     if step.action == Action.PLAY:
         return [deck.id for deck in state.decks_held_by(seat) if deck.is_playable]
     if step.action == Action.BAN_MATCHUP:
-        return unbanned_matchup_orders(state)
+        return remaining_matchup_orders(state)
     return []
 
 
@@ -309,6 +341,14 @@ def unbanned_matchup_orders(state):
         revealed.step.order for revealed in state.history
         if revealed.step.is_play and revealed.step.order not in state.banned_matchup_orders
     ]
+
+
+def remaining_matchup_orders(state):
+    return [order for order in unbanned_matchup_orders(state) if order not in state.undrawn_matchup_orders]
+
+
+def is_matchup_out(state, order):
+    return order in state.banned_matchup_orders or order in state.undrawn_matchup_orders
 
 
 def required_pick_count(state, step, seat):
@@ -443,6 +483,9 @@ def simulate_template_steps(steps):
         if step.is_matchup_ban:
             error = matchup_ban_error(display_number, steps, step, fewest_matchups)
             fewest_matchups = max(0, fewest_matchups - MATCHUPS_REMOVED_BY_SEPARATE_BANS)
+        elif step.is_sample:
+            error = sample_error(display_number, steps, step, fewest_matchups)
+            fewest_matchups = min(fewest_matchups, MATCHUPS_LEFT_BY_SAMPLE)
         else:
             error = shortage_error(display_number, steps, step, cautious, hopeful)
             apply_step_to_estimates(step, cautious, hopeful)
@@ -456,9 +499,27 @@ def trace_for(step, cautious, hopeful, fewest_matchups, error=''):
         step.order, cautious.open, hopeful.open, cautious.safed, hopeful.safed, fewest_matchups, error)
 
 
+def follows_only_losing_decks_play(steps, step):
+    return any(
+        other.is_play and other.order < step.order and other.played_deck_rule == PlayedDeckRule.LOSING_ONLY
+        for other in steps)
+
+
+def sample_error(display_number, steps, step, fewest_matchups):
+    if follows_only_losing_decks_play(steps, step):
+        return str(_(
+            'Step {number} ({label}): a matchup can\'t be drawn after a Play step that uses '
+            '"Only losing decks", because those games must be played before the match can continue.'
+        ).format(number=display_number, label=step_label(steps, step)))
+    if fewest_matchups < MATCHUPS_LEFT_BY_SAMPLE:
+        return str(_(
+            'Step {number} ({label}): needs at least one earlier matchup to draw from.'
+        ).format(number=display_number, label=step_label(steps, step)))
+    return ''
+
+
 def matchup_ban_error(display_number, steps, step, fewest_matchups):
-    if any(other.is_play and other.order < step.order and other.played_deck_rule == PlayedDeckRule.LOSING_ONLY
-           for other in steps):
+    if follows_only_losing_decks_play(steps, step):
         return str(_(
             'Step {number} ({label}): matchups can\'t be banned after a Play step that uses '
             '"Only losing decks", because those games must be played before the match can continue.'
@@ -535,6 +596,9 @@ def structural_errors_for_step(display_number, step):
     elif step.is_matchup_ban and step.quantity != 1:
         errors.append(str(_('Step {number}: a Ban matchup step always bans one matchup.').format(
             number=display_number)))
+    elif step.is_sample and step.quantity != 1:
+        errors.append(str(_('Step {number}: a Sample step always draws one matchup.').format(
+            number=display_number)))
     elif not 1 <= step.quantity <= maximum:
         errors.append(str(_('Step {number}: quantity must be between 1 and {maximum}.').format(
             number=display_number, maximum=maximum)))
@@ -548,7 +612,7 @@ def structural_errors_for_step(display_number, step):
 def games_won(state):
     tally = {seat: 0 for seat in SEATS}
     for step in play_steps(state.steps[:state.revealed_count]):
-        if step.order in state.banned_matchup_orders:
+        if is_matchup_out(state, step.order):
             continue
         winner = state.winners.get(step.order)
         if winner in tally:
@@ -585,6 +649,8 @@ def results_summary_lines(
                 for seat in SEATS
             ]
             lines.append(f'{summary_heading(state.steps, step)}: ' + '; '.join(fragments))
+        elif step.is_sample:
+            lines.append(f'{summary_heading(state.steps, step)}: {sample_outcome(state.steps, revealed)}')
         else:
             fragments = [
                 f'{seat_names[seat]} {past_tense[step.action]} {names_for(picks[seat]) or "nothing"}'
@@ -596,6 +662,15 @@ def results_summary_lines(
         lines.append('Games won: ' + ', '.join(f'{seat_names[seat]} {tally[seat]}' for seat in SEATS))
     lines.append(share_url)
     return lines
+
+
+def sample_outcome(steps, revealed):
+    if revealed.drawn_matchup_order is None:
+        return str(_('No matchup to draw'))
+    drawn_label = game_label(steps, steps[revealed.drawn_matchup_order])
+    if revealed.was_only_candidate:
+        return str(_('{matchup} was the only matchup left').format(matchup=drawn_label))
+    return str(_('{matchup} was drawn at random').format(matchup=drawn_label))
 
 
 def score_line(seat_names, host_score, guest_score):
@@ -626,6 +701,8 @@ def play_summary_line(state, step, picks_by_seat, seat_names, deck_names, scores
     winner = state.winners.get(step.order)
     if step.order in state.banned_matchup_orders:
         outcome = 'banned'
+    elif step.order in state.undrawn_matchup_orders:
+        outcome = 'not drawn'
     elif winner is None:
         outcome = 'result not recorded'
     else:

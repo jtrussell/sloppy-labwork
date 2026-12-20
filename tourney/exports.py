@@ -30,15 +30,15 @@ def get_export_matches(tournament):
     ).order_by('round__stage__order', 'round__order', 'created_on', 'id'))
 
 
-def get_display_name(stage_player):
-    return stage_player.player.get_display_name()
+def get_export_name(stage_player):
+    return stage_player.player.get_export_name()
 
 
 def get_winner_cell(match):
     if not match.has_result():
         return ''
     winner = match.result.winner
-    return get_display_name(winner) if winner else TIE_CELL
+    return get_export_name(winner) if winner else TIE_CELL
 
 
 def get_match_cells(match, includes_pod):
@@ -47,8 +47,8 @@ def get_match_cells(match, includes_pod):
     if includes_pod:
         cells.append(match.player_one.pod.name if match.player_one.pod else '')
     cells.extend([
-        get_display_name(match.player_one),
-        get_display_name(match.player_two),
+        get_export_name(match.player_one),
+        get_export_name(match.player_two),
         get_winner_cell(match),
         result.player_one_score if result else None,
         result.player_two_score if result else None,
@@ -141,8 +141,8 @@ class TradeSecretsColumns:
             match.trade_secrets_session,
             (player_one_seat, player_two_seat),
             {
-                player_one_seat: get_display_name(match.player_one),
-                player_two_seat: get_display_name(match.player_two),
+                player_one_seat: get_export_name(match.player_one),
+                player_two_seat: get_export_name(match.player_two),
             },
         )
 

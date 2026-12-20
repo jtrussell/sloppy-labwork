@@ -1066,8 +1066,15 @@ a.card:hover {
 }
 
 .chip__icon {
+  flex-shrink: 0;
   width: 14px;
   height: 14px;
+}
+
+.chip__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chip--primary {
@@ -1503,6 +1510,86 @@ a.list__item:hover .list__title {
   font-weight: var(--weight-bold);
 }
 
+.deck-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.deck-item > * + * {
+  margin-top: 0;
+}
+
+.deck-item__set {
+  width: 4rem;
+  height: 4rem;
+}
+
+.deck-item__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.deck-item__name {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-snug);
+  overflow-wrap: anywhere;
+}
+
+.deck-item__houses {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.deck-item__house {
+  width: 2rem;
+  height: 2rem;
+}
+
+@media (min-width: 480px) {
+  .deck-item__set {
+    width: 6rem;
+    height: 6rem;
+  }
+}
+
+.deck-item--compact .deck-item__set {
+  width: 2.5rem;
+  height: 2.5rem;
+}
+
+.deck-item--compact .deck-item__name {
+  font-size: var(--text-base);
+}
+
+.deck-item--compact .deck-item__house {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+@media (min-width: 480px) {
+  .deck-item--compact .deck-item__body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--space-3);
+  }
+
+  .deck-item--compact .deck-item__houses {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    align-self: center;
+  }
+}
+
+.deck-list {
+  display: grid;
+  gap: var(--space-3);
+}
+
 .segmented {
   display: flex;
   gap: 4px;
@@ -1542,10 +1629,15 @@ a.list__item:hover .list__title {
   color: var(--color-text);
 }
 
-.segmented__option:is([aria-current="page"], [aria-current="true"], [aria-selected="true"], [aria-pressed="true"]) {
+.segmented__option:is([aria-current="page"], [aria-current="true"], [aria-selected="true"], [aria-pressed="true"], :has(input:checked)) {
   background-color: var(--color-surface-raised);
   box-shadow: inset 0 0 0 1px var(--color-border-control);
   color: var(--color-primary);
+}
+
+.segmented__option:has(input:focus-visible) {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
 }
 
 .form > * + * {
@@ -1821,6 +1913,10 @@ a.list__item:hover .list__title {
 
 .table--dense :is(th, td) {
   padding: var(--space-2) var(--space-1);
+}
+
+.table--dense :is(th, td):first-child {
+  padding-left: var(--space-2);
 }
 
 .table--selectable tbody tr:hover > td {

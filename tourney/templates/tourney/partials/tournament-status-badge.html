@@ -1,0 +1,7 @@
+{% if tournament.is_closed %}
+    <span class="badge badge--danger">Closed</span>
+{% elif tournament.is_accepting_registrations %}
+    <span class="badge badge--success">Open Registration</span>
+{% else %}
+    <span class="badge">In Progress</span>
+{% endif %}

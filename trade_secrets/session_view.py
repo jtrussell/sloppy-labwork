@@ -16,6 +16,7 @@ ACTION_ICONS = {
     Action.STEAL: 'swap',
     Action.PLAY: 'play',
     Action.BAN_MATCHUP: 'ban',
+    Action.SAMPLE: 'swap',
 }
 
 PLAY_RULE_HINTS = {
@@ -51,6 +52,7 @@ REVEAL_TITLES = {
     Action.SAFE: 'Safes revealed',
     Action.STEAL: 'Heist complete',
     Action.BAN_MATCHUP: 'Matchup bans revealed',
+    Action.SAMPLE: 'Matchup drawn',
 }
 
 
@@ -179,6 +181,9 @@ class HistoryEntry:
     can_reset: bool = False
     is_result_locked: bool = False
     is_banned: bool = False
+    is_undrawn: bool = False
+    is_sample: bool = False
+    detail: str = ''
     is_awaiting_ban: bool = False
     warns_about_eligibility: bool = False
 
@@ -370,7 +375,7 @@ class SessionViewBuilder:
     def orders_of_plays_to_feature(self):
         if self.phase not in engine.FINISHED_PHASES:
             return set()
-        return set(engine.unbanned_matchup_orders(self.state))
+        return set(engine.remaining_matchup_orders(self.state))
 
     def ids_of_decks_in_featured_plays(self):
         return {
@@ -528,6 +533,8 @@ class SessionViewBuilder:
             return _('Your decks are locked in')
         if step.is_submit:
             return _('Submit {count} decks').format(count=step.quantity)
+        if step.is_sample:
+            return _('Drawing a matchup')
         if role != Role.PLAYER:
             return engine.step_label(self.state.steps, step)
         opponent = self.opponent_name()
@@ -555,9 +562,11 @@ class SessionViewBuilder:
             return _('You can change them until {name} submits.').format(name=self.opponent_name())
         if step.is_submit:
             return _('Hidden from your opponent until you both submit.')
+        if step.is_sample:
+            return ''
         if step.is_play and engine.is_matchup(self.state.steps, step):
             return (
-                _(GAME_TYPE_HINTS[step.game_type]) + _('This matchup is played after the matchup bans. ')
+                _(GAME_TYPE_HINTS[step.game_type]) + self.matchup_fate_hint(step)
                 + _(PLAY_RULE_HINTS[step.played_deck_rule]))
         if step.is_play:
             return _(GAME_TYPE_HINTS[step.game_type]) + _(PLAY_RULE_HINTS[step.played_deck_rule])
@@ -568,6 +577,11 @@ class SessionViewBuilder:
             Action.STEAL: _('Stolen decks join your lineup. Steals resolve at the same time.'),
         }
         return hints[step.action]
+
+    def matchup_fate_hint(self, step):
+        if any(other.is_matchup_ban and other.order > step.order for other in self.state.steps):
+            return _('This matchup is played after the matchup bans. ')
+        return _('One matchup will be drawn at random to be played. ')
 
     def lineup_order(self):
         if self.viewer_seat:
@@ -602,7 +616,7 @@ class SessionViewBuilder:
 
     def unplayed_matchup_labels(self):
         unbanned_matchup_orders = [
-            order for order in engine.unbanned_matchup_orders(self.state)
+            order for order in engine.remaining_matchup_orders(self.state)
             if engine.is_matchup(self.state.steps, self.state.steps[order])
         ]
         if any(order in self.results for order in unbanned_matchup_orders):
@@ -697,6 +711,9 @@ class SessionViewBuilder:
         if order in self.state.banned_matchup_orders:
             return DeckBadge(kind='game-banned', icon='play', label=_('{tag} Banned').format(tag=tag),
                              short_label=str(number))
+        if order in self.state.undrawn_matchup_orders:
+            return DeckBadge(kind='game-banned', icon='play', label=_('{tag} Not drawn').format(tag=tag),
+                             short_label=str(number))
         if winner is None:
             return DeckBadge(kind='game', icon='play', label=tag, short_label=str(number), is_featured=is_featured)
         if self.played_by_winner(order, deck_state):
@@ -758,6 +775,8 @@ class SessionViewBuilder:
             )
             if step.is_play:
                 self.fill_play_entry(entry, step)
+            if step.is_sample:
+                self.fill_sample_entry(entry, revealed)
             entries.append(entry)
         return entries
 
@@ -785,6 +804,11 @@ class SessionViewBuilder:
             return self.history_title(step)
         return _(REVEAL_TITLES[step.action])
 
+    def fill_sample_entry(self, entry, revealed):
+        entry.is_sample = True
+        entry.detail = engine.sample_outcome(self.state.steps, revealed)
+        entry.seat_picks = []
+
     def fill_play_entry(self, entry, step):
         result = self.results.get(step.order)
         entry.is_play = True
@@ -801,7 +825,8 @@ class SessionViewBuilder:
         if result is not None:
             entry.winner_name = self.seat_names[result.winner_seat]
             entry.score_line = engine.score_line(self.seat_names, result.host_score, result.guest_score)
-        if self.viewer_seat and not entry.is_banned and not entry.is_awaiting_ban:
+        entry.is_undrawn = step.order in self.state.undrawn_matchup_orders
+        if self.viewer_seat and not entry.is_banned and not entry.is_undrawn and not entry.is_awaiting_ban:
             entry.can_record = not entry.is_result_locked
             entry.can_reset = entry.has_result and not entry.is_result_locked
 

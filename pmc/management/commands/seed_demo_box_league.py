@@ -24,7 +24,7 @@ UNPLAYED_EVERY_NTH_MATCH = 3
 class Command(BaseCommand):
     help = (
         'Creates a demo box league: three tiers in a pyramid (1, 2 and 4 boxes), a completed session, '
-        'an active session, players leaving after it, and a staff preview of the next session.')
+        'an active session, players leaving after it, a dropped player, and a staff preview of the next session.')
 
     def add_arguments(self, parser):
         parser.add_argument('--playgroup', default='demo-box-league',
@@ -117,7 +117,8 @@ class Command(BaseCommand):
         self.record_results(league, second_session, leave_some_unplayed=True)
 
         for leaving_player in self.players_leaving(second_session):
-            league.opt_out_of_next_session(leaving_player)
+            league.leave(leaving_player)
+        league.drop_from_session(self.player_dropping(second_session), organizer.user)
         league.join(self.get_member(playgroup, NEWCOMER_USERNAME))
         league.plan_next_session()
         return league
@@ -139,16 +140,23 @@ class Command(BaseCommand):
         top_box, bottom_box = summaries[0], summaries[-1]
         return [top_box.standings[1].member, bottom_box.standings[0].member]
 
+    def player_dropping(self, session):
+        silver_box = session.get_box_summaries()[1]
+        return silver_box.standings[-1].member
+
+    def names_of(self, member_ids):
+        return ', '.join(sorted(
+            str(member) for member in PlaygroupMember.objects.filter(pk__in=member_ids).select_related('user')))
+
     def describe(self, league):
         active_session = league.get_active_session()
         preview = league.get_proposed_session()
-        leaving_names = ', '.join(
-            str(roster_entry.member)
-            for roster_entry in league.roster.filter(
-                is_leaving_after_session=True).select_related('member__user'))
+        dropped_member_ids = active_session.get_dropped_member_ids()
+        leaving_member_ids = active_session.get_leaving_member_ids() - dropped_member_ids
         return [
             f'Session {active_session.number} is active with some results still to record.',
-            f'Leaving after session {active_session.number}: {leaving_names}.',
+            f'Leaving after session {active_session.number}: {self.names_of(leaving_member_ids)}.',
+            f'Dropped from session {active_session.number}: {self.names_of(dropped_member_ids)}.',
             f'{NEWCOMER_USERNAME} joined mid-session and is waiting for the next one.',
             f'Session {preview.number} is a staff-only preview, ready to adjust and start.',
         ]

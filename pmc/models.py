@@ -9,16 +9,19 @@ from django.utils.translation import ngettext
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.core.exceptions import ValidationError, PermissionDenied
 from django.utils import timezone
-from django.utils.timesince import timeuntil
+from django.utils.timesince import TIME_STRINGS as TIME_UNIT_STRINGS
+from django.utils.html import avoid_wrapping
 from contextlib import contextmanager
-from itertools import combinations
+from itertools import combinations, count
 from . import ladder_honors
 from . import ladder_notifications
 from .discord_webhooks import validate_discord_webhook_url
 import calendar
+import random
 from .box_league_placement import (
-    MINIMUM_PLAYERS_PER_BOX, CompletedBox, boxes_per_level_of, linear_tier_box_counts,
-    movement_for_box, next_session_order, place_into_boxes, pyramid_tier_box_counts, rank_box,
+    MINIMUM_PLAYERS_PER_BOX, CompletedBox, box_movement, linear_tier_box_counts,
+    next_session_members_by_level, occupied_levels_of, place_into_boxes, place_into_shape,
+    pyramid_tier_box_counts, rank_box, relegations_from_box, usable_tier_box_counts,
 )
 from django.dispatch import receiver
 from django.db.models.signals import post_save
@@ -27,11 +30,14 @@ from django.db.models.functions import Cast, Coalesce, Rank
 from django.db.models.lookups import GreaterThan
 from django.conf import settings
 from io import BytesIO
-from collections import namedtuple
+from collections import Counter, namedtuple
 import qrcode
 import boto3
 import hashlib
 from decks.models import Deck
+from trade_secrets import engine as trade_secrets_engine
+from trade_secrets.engine import Seat
+from trade_secrets.models import PreloadedLineup, Session as TradeSecretsSession
 
 
 def exclude_upcoming_event_results(qs):
@@ -2240,7 +2246,9 @@ class MatchResult(models.Model):
 
 LadderStanding = namedtuple('LadderStanding', [
     'rank', 'entry', 'is_viewer', 'can_be_challenged', 'challenge_block_reason', 'has_open_challenge',
-    'top_spot_description', 'honors'])
+    'top_spot_description', 'honors', 'defender_shield', 'viewer_rematch_wait'])
+
+DefenderShield = namedtuple('DefenderShield', ['defended_against', 'defended_on', 'ends_on', 'remaining'])
 
 TOP_SPOT_DESCRIPTIONS = (
     _('Champion for %(duration)s'),
@@ -2251,6 +2259,22 @@ TOP_SPOT_DESCRIPTIONS = (
     _('Lording over %(playgroup)s for %(duration)s'),
     _('Collecting tears in %(playgroup)s for %(duration)s'),
 )
+
+
+ROUNDED_TIME_UNITS = (
+    ('day', 24 * 60 * 60),
+    ('hour', 60 * 60),
+    ('minute', 60),
+)
+
+
+def describe_rounded_time_until(moment):
+    seconds_remaining = max((moment - timezone.now()).total_seconds(), 0)
+    for unit_name, unit_seconds in ROUNDED_TIME_UNITS:
+        if seconds_remaining >= unit_seconds:
+            break
+    rounded_count = max(int(seconds_remaining / unit_seconds + 0.5), 1)
+    return avoid_wrapping(TIME_UNIT_STRINGS[unit_name] % {'num': rounded_count})
 
 
 def describe_top_spot(playgroup, full_days_held):
@@ -2274,6 +2298,10 @@ class Ladder(models.Model):
     challenge_range = models.PositiveSmallIntegerField(
         default=3, validators=[MinValueValidator(1)],
         help_text=_('How many places above themselves a player may challenge.'))
+    reach_past_busy = models.PositiveSmallIntegerField(
+        default=0,
+        verbose_name=_('Reach past busy'),
+        help_text=_("Extra places above a player's reach. When nobody within reach can be challenged, they may challenge the nearest player in these places who can. 0 turns this off."))
     open_challenge_limit = models.PositiveSmallIntegerField(
         default=1, validators=[MinValueValidator(1)],
         help_text=_('The most open challenges a player may be part of at once, issued or received.'))
@@ -2290,6 +2318,10 @@ class Ladder(models.Model):
         default=False,
         verbose_name=_('Allow Next Available challenges'),
         help_text=_('When enabled, players with nobody free to challenge can get in line to challenge the next player who becomes available.'))
+    defender_shield_enabled = models.BooleanField(
+        default=False,
+        verbose_name=_('Defender Shield'),
+        help_text=_('When enabled, a player who defends against a challenge cannot be challenged again for the cooldown period, or until they issue a challenge themselves. Players ranked within the challenge range of #1 are never shielded.'))
     description = models.TextField(
         default=None, null=True, blank=True,
         help_text=_('Optional. Instructions or other info for players. Markdown supported.'))
@@ -2371,13 +2403,62 @@ class Ladder(models.Model):
         )
 
     def get_challenge_ineligibility_reason(self, challenger, defender):
+        entries = self.get_ordered_entries()
         return self._challenge_ineligibility_reason(
-            [entry.member_id for entry in self.get_ordered_entries()],
+            entries,
             list(self.get_open_challenges()),
             self._get_last_contact_on_by_opponent_id(challenger),
+            self.get_defender_shields_by_member_id(entries),
             challenger,
             defender,
         )
+
+    def is_exempt_from_defender_shield(self, rank):
+        return rank <= max(self.challenge_range - 1, 1)
+
+    def get_first_shieldable_rank(self):
+        return max(self.challenge_range - 1, 1) + 1
+
+    def get_defender_shields_by_member_id(self, entries):
+        if not self.challenges_enabled or not self.defender_shield_enabled or self.rematch_cooldown_days == 0:
+            return {}
+        cooldown = timedelta(days=self.rematch_cooldown_days)
+        shield_window_start = timezone.now() - cooldown
+        latest_defence_by_member_id = {}
+        for defended_challenge in self.challenges.filter(
+            status=LadderChallenge.ChallengeStatuses.COMPLETED,
+            resolved_on__gt=shield_window_start,
+        ).select_related('match__player_one__user').order_by('resolved_on', 'pk'):
+            latest_defence_by_member_id[defended_challenge.match.player_two_id] = defended_challenge
+        if not latest_defence_by_member_id:
+            return {}
+
+        latest_challenge_issued_on_by_member_id = {}
+        for challenger_id, issued_on in self.challenges.filter(
+            match__player_one_id__in=latest_defence_by_member_id.keys(),
+            issued_on__gt=shield_window_start,
+        ).exclude(
+            status=LadderChallenge.ChallengeStatuses.VOIDED
+        ).values_list('match__player_one_id', 'issued_on'):
+            latest_challenge_issued_on_by_member_id[challenger_id] = max(
+                latest_challenge_issued_on_by_member_id.get(challenger_id, issued_on), issued_on)
+
+        shields_by_member_id = {}
+        for rank, entry in enumerate(entries, start=1):
+            latest_defence = latest_defence_by_member_id.get(entry.member_id)
+            if latest_defence is None or self.is_exempt_from_defender_shield(rank):
+                continue
+            latest_challenge_issued_on = latest_challenge_issued_on_by_member_id.get(entry.member_id)
+            if latest_challenge_issued_on is not None and latest_challenge_issued_on > latest_defence.resolved_on:
+                continue
+            shield_ends_on = latest_defence.resolved_on + cooldown
+            shields_by_member_id[entry.member_id] = DefenderShield(
+                defended_against=latest_defence.match.player_one,
+                defended_on=latest_defence.resolved_on,
+                ends_on=shield_ends_on,
+                remaining=describe_rounded_time_until(shield_ends_on),
+            )
+        return shields_by_member_id
 
     def _get_last_contact_on_by_opponent_id(self, member):
         if member is None or self.rematch_cooldown_days == 0:
@@ -2410,6 +2491,12 @@ class Ladder(models.Model):
         honors_by_member_id = self.get_honors_by_member_id(entries)
         viewer_last_contact_on_by_opponent_id = self._get_last_contact_on_by_opponent_id(
             viewer_member) if viewer_index is not None else {}
+        defender_shields_by_member_id = self.get_defender_shields_by_member_id(entries)
+        reach_past_busy_defender = None
+        if self.challenges_enabled and viewer_index is not None:
+            reach_past_busy_defender = self._find_reach_past_busy_defender(
+                entries, open_challenges, viewer_last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, viewer_member)
 
         standings = []
         for index, entry in enumerate(entries):
@@ -2419,20 +2506,29 @@ class Ladder(models.Model):
                 and 0 < viewer_index - index <= self.challenge_range
             )
             challenge_block_reason = None
+            viewer_rematch_wait = None
             if is_within_viewer_reach:
                 challenge_block_reason = self._challenge_ineligibility_reason(
-                    ranked_member_ids, open_challenges, viewer_last_contact_on_by_opponent_id,
-                    viewer_member, entry.member)
+                    entries, open_challenges, viewer_last_contact_on_by_opponent_id,
+                    defender_shields_by_member_id, viewer_member, entry.member)
+            if is_within_viewer_reach and entry.member_id not in defender_shields_by_member_id:
+                viewer_rematch_wait = self._describe_rematch_wait(
+                    viewer_last_contact_on_by_opponent_id.get(entry.member_id))
+            has_open_challenge = entry.member_id in members_with_open_challenges
             standings.append(LadderStanding(
                 rank=index + 1,
                 entry=entry,
                 is_viewer=index == viewer_index,
-                can_be_challenged=is_within_viewer_reach and challenge_block_reason is None,
+                can_be_challenged=(
+                    (is_within_viewer_reach and challenge_block_reason is None)
+                    or (reach_past_busy_defender is not None and reach_past_busy_defender.pk == entry.member_id)),
                 challenge_block_reason=challenge_block_reason,
-                has_open_challenge=entry.member_id in members_with_open_challenges,
+                has_open_challenge=has_open_challenge,
                 top_spot_description=describe_top_spot(
                     self.playgroup, entry.get_full_days_in_position()) if index == 0 else None,
                 honors=honors_by_member_id[entry.member_id],
+                defender_shield=None if has_open_challenge else defender_shields_by_member_id.get(entry.member_id),
+                viewer_rematch_wait=viewer_rematch_wait,
             ))
         return standings
 
@@ -2460,6 +2556,14 @@ class Ladder(models.Model):
             entries.remove(entry)
             entry.delete()
 
+    def shuffle(self):
+        with self._ordered_entries_for_update() as entries:
+            self.void_open_challenges()
+            self.clear_next_available_queue()
+            for entry in entries:
+                entry.next_available_requested_on = None
+            random.shuffle(entries)
+
     def ascend_as_madlad(self, member):
         with self._ordered_entries_for_update() as entries:
             entry = self._require_entry(entries, member)
@@ -2479,9 +2583,10 @@ class Ladder(models.Model):
     def issue_challenge(self, challenger, defender):
         with self._ordered_entries_for_update() as entries:
             reason = self._challenge_ineligibility_reason(
-                [entry.member_id for entry in entries],
+                entries,
                 list(self.get_open_challenges()),
                 self._get_last_contact_on_by_opponent_id(challenger),
+                self.get_defender_shields_by_member_id(entries),
                 challenger,
                 defender,
             )
@@ -2555,14 +2660,37 @@ class Ladder(models.Model):
         ranked_member_ids = [entry.member_id for entry in entries]
         open_challenges = list(self.get_open_challenges())
         last_contact_on_by_opponent_id = self._get_last_contact_on_by_opponent_id(challenger)
+        defender_shields_by_member_id = self.get_defender_shields_by_member_id(entries)
         challenger_index = ranked_member_ids.index(challenger.pk)
         farthest_reachable_index = max(challenger_index - self.challenge_range, 0)
         for entry in entries[farthest_reachable_index:challenger_index]:
             reason = self._challenge_ineligibility_reason(
-                ranked_member_ids, open_challenges, last_contact_on_by_opponent_id, challenger, entry.member)
+                entries, open_challenges, last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, challenger, entry.member)
             if reason is None:
                 return entry.member
-        return None
+        return self._find_reach_past_busy_defender(
+            entries, open_challenges, last_contact_on_by_opponent_id,
+            defender_shields_by_member_id, challenger)
+
+    def _find_reach_past_busy_defender(self, entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger):
+        if self.reach_past_busy == 0:
+            return None
+        ranked_member_ids = [entry.member_id for entry in entries]
+        challenger_index = ranked_member_ids.index(challenger.pk)
+
+        def is_available(entry):
+            return self._availability_ineligibility_reason(
+                open_challenges, last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, challenger, entry.member) is None
+
+        first_beyond_reach_index = challenger_index - self.challenge_range
+        entries_within_reach = entries[max(first_beyond_reach_index, 0):challenger_index]
+        if first_beyond_reach_index <= 0 or any(is_available(entry) for entry in entries_within_reach):
+            return None
+        farthest_extra_reach_index = max(first_beyond_reach_index - self.reach_past_busy, 0)
+        entries_past_reach_nearest_first = reversed(entries[farthest_extra_reach_index:first_beyond_reach_index])
+        return next((entry.member for entry in entries_past_reach_nearest_first if is_available(entry)), None)
 
     def _create_challenge(self, entries, challenger, defender, is_from_next_available_queue=False):
         match = Match.objects.create(
@@ -2813,6 +2941,12 @@ class Ladder(models.Model):
             return None
         return last_contact_on + timedelta(days=self.rematch_cooldown_days)
 
+    def _describe_rematch_wait(self, last_contact_on):
+        rematch_available_on = self._get_rematch_available_on(last_contact_on)
+        if rematch_available_on is None or rematch_available_on <= timezone.now():
+            return None
+        return describe_rounded_time_until(rematch_available_on)
+
     @staticmethod
     def _find_entry(entries, member):
         return next((entry for entry in entries if entry.member_id == member.pk), None)
@@ -2823,7 +2957,8 @@ class Ladder(models.Model):
             return len(entries)
         return min(max(rank, 1), len(entries) + 1) - 1
 
-    def _challenge_ineligibility_reason(self, ranked_member_ids, open_challenges, last_contact_on_by_opponent_id, challenger, defender):
+    def _challenge_ineligibility_reason(self, entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender):
+        ranked_member_ids = [entry.member_id for entry in entries]
         if not self.challenges_enabled:
             return _('Challenges are disabled on this ladder.')
         if challenger.pk not in ranked_member_ids:
@@ -2838,17 +2973,36 @@ class Ladder(models.Model):
         if places_above_challenger < 1:
             return _('You can only challenge players ranked above you.')
         if places_above_challenger > self.challenge_range:
+            return self._beyond_reach_ineligibility_reason(
+                entries, open_challenges, last_contact_on_by_opponent_id,
+                defender_shields_by_member_id, challenger, defender, places_above_challenger)
+        return self._availability_ineligibility_reason(
+            open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender)
+
+    def _beyond_reach_ineligibility_reason(self, entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender, places_above_challenger):
+        if places_above_challenger > self.challenge_range + self.reach_past_busy:
             return _('You can only challenge players up to %(range)s places above you.') % {
                 'range': self.challenge_range}
+        reach_past_busy_defender = self._find_reach_past_busy_defender(
+            entries, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger)
+        if reach_past_busy_defender is None or reach_past_busy_defender.pk != defender.pk:
+            return _('Beyond %(range)s places above you, you can only challenge the nearest available player, and only when nobody closer can be challenged.') % {
+                'range': self.challenge_range}
+        return None
 
+    def _availability_ineligibility_reason(self, open_challenges, last_contact_on_by_opponent_id, defender_shields_by_member_id, challenger, defender):
         if any(challenge.match.involves(challenger) and challenge.match.involves(defender) for challenge in open_challenges):
             return _('You already have an open challenge with %(name)s.') % {'name': defender}
 
-        rematch_available_on = self._get_rematch_available_on(
-            last_contact_on_by_opponent_id.get(defender.pk))
-        if rematch_available_on is not None and rematch_available_on > timezone.now():
+        rematch_wait = self._describe_rematch_wait(last_contact_on_by_opponent_id.get(defender.pk))
+        if rematch_wait is not None:
             return _('You can challenge %(name)s again in %(time)s.') % {
-                'name': defender, 'time': timeuntil(rematch_available_on, depth=1)}
+                'name': defender, 'time': rematch_wait}
+
+        defender_shield = defender_shields_by_member_id.get(defender.pk)
+        if defender_shield is not None:
+            return _('%(name)s is shielded after defending recently. They can be challenged again in %(time)s.') % {
+                'name': defender, 'time': defender_shield.remaining}
 
         def count_open_challenges_involving(member):
             return sum(1 for challenge in open_challenges if challenge.match.involves(member))
@@ -2953,16 +3107,86 @@ class BoxLeagueRuleViolation(Exception):
     pass
 
 
+class BoxLineupMissing(BoxLeagueRuleViolation):
+    def __init__(self, members):
+        self.members = members
+        super().__init__(
+            _('Waiting on decks from %(names)s.') % {'names': ', '.join(str(member) for member in members)})
+
+
+BoxLineup = namedtuple('BoxLineup', ['deck_ids', 'source_version'])
+
+
+def required_lineup_deck_count(trade_secrets_template, is_lineup_required):
+    if not is_lineup_required or trade_secrets_template is None:
+        return None
+    return trade_secrets_template.deck_count or None
+
+
+def as_box_lineup(lineup_decks):
+    return BoxLineup(
+        deck_ids=tuple(lineup_deck.deck_id for lineup_deck in lineup_decks),
+        source_version=lineup_decks[0].source_version,
+    )
+
+
 BoxStanding = namedtuple('BoxStanding', [
-    'rank', 'member', 'played', 'wins', 'ties', 'losses', 'points', 'is_promoted', 'is_relegated'])
-BoxSummary = namedtuple('BoxSummary', [
-    'box', 'name', 'standings', 'box_matches', 'is_viewer_box'])
+    'rank', 'member', 'played', 'wins', 'ties', 'losses', 'points', 'is_promoted', 'is_relegated',
+    'is_dropped', 'is_leaving'])
+BoxPlayerOrigin = namedtuple('BoxPlayerOrigin', ['previous_box_name', 'was_dropped'])
 
 
-def box_display_name(tier_name, position_in_level, boxes_on_level):
+class BoxSummary(namedtuple('BoxSummary', [
+        'box', 'name', 'standings', 'box_matches', 'is_viewer_box'])):
+    __slots__ = ()
+
+    def get_counted_matches(self):
+        member_ids = {standing.member.pk for standing in self.standings}
+        return [
+            box_match for box_match in self.box_matches
+            if box_match.match.player_one_id in member_ids
+            and box_match.match.player_two_id in member_ids
+        ]
+
+    def get_played_matches(self):
+        played_matches = [
+            box_match for box_match in self.get_counted_matches() if box_match.match.has_result()]
+        return sorted(
+            played_matches, key=lambda box_match: box_match.match.result.updated_on, reverse=True)
+
+    def get_unplayed_matches(self):
+        return [
+            box_match for box_match in self.get_counted_matches() if not box_match.match.has_result()]
+
+    def get_match_count(self):
+        return len(self.get_counted_matches())
+
+    def get_played_count(self):
+        return len(self.get_played_matches())
+
+    def get_percent_played(self):
+        match_count = self.get_match_count()
+        return round(100 * self.get_played_count() / match_count) if match_count else 0
+
+    def get_promoted_count(self):
+        return sum(1 for standing in self.standings if standing.is_promoted)
+
+    def get_relegated_count(self):
+        return sum(1 for standing in self.standings if standing.is_relegated)
+
+
+def box_display_name(tier_name, box_name, boxes_on_level):
     if boxes_on_level == 1:
         return tier_name
-    return f'{tier_name} {chr(ord("A") + position_in_level - 1)}'
+    return f'{tier_name} {box_name}'
+
+
+def default_box_name(position):
+    return chr(ord('A') + position - 1) if position <= 26 else str(position)
+
+
+def first_unused_box_name(taken_names):
+    return next(name for name in map(default_box_name, count(1)) if name not in taken_names)
 
 
 class BoxLeague(models.Model):
@@ -2980,16 +3204,26 @@ class BoxLeague(models.Model):
         max_length=10, choices=Layouts.choices, default=Layouts.LINEAR)
     target_box_size = models.PositiveSmallIntegerField(
         default=5, validators=[MinValueValidator(MINIMUM_PLAYERS_PER_BOX)],
-        help_text=_('Used to suggest how many boxes each session needs. You can add or remove boxes when planning a session.'))
+        help_text=_('Used to suggest how many boxes the first session needs. You can add or remove boxes when planning a session.'))
     promotion_count = models.PositiveSmallIntegerField(
         default=1,
-        help_text=_('How many players move up from each box.'))
+        help_text=_('How many players move up from a new box. Each box can be given its own number.'))
     relegation_count = models.PositiveSmallIntegerField(
         default=1,
-        help_text=_('How many players move down from each box. Doubled where the tier below has twice as many boxes.'))
+        help_text=_('How many players move down from a new box. Each box can be given its own number.'))
     session_length_months = models.PositiveSmallIntegerField(
         default=1, validators=[MinValueValidator(1)],
         help_text=_('Used to suggest the end date of each session.'))
+    trade_secrets_template = models.ForeignKey(
+        'trade_secrets.SessionTemplate', on_delete=models.RESTRICT, related_name='box_leagues',
+        default=None, null=True, blank=True,
+        help_text=_('Optional. Players get a link from each match to a Trade Secrets session that uses this template. You can choose a different one when starting a session.'))
+    is_lineup_required = models.BooleanField(
+        default=False,
+        help_text=_('Players submit the decks they will play before joining and before each session. Needs a Trade Secrets template.'))
+    are_lineups_visible_to_opponents = models.BooleanField(
+        default=False,
+        help_text=_('The two players in a match can see each other\'s submitted decks before they play.'))
     created_on = models.DateTimeField(auto_now_add=True)
     created_by = models.ForeignKey(
         'auth.User', on_delete=models.SET_NULL, related_name='+',
@@ -3019,9 +3253,6 @@ class BoxLeague(models.Model):
             tier_names_by_level = self.get_tier_names_by_level()
         return tier_names_by_level.get(level) or BoxLeagueTier.default_name(level)
 
-    def has_unbalanced_movement(self):
-        return self.promotion_count != self.relegation_count
-
     def suggested_box_count(self, player_count):
         return max(1, round(player_count / self.target_box_size))
 
@@ -3043,10 +3274,6 @@ class BoxLeague(models.Model):
     def get_roster_member_ids(self):
         return list(self.roster.order_by('joined_on', 'pk').values_list('member_id', flat=True))
 
-    def get_returning_member_ids(self):
-        return list(self.roster.filter(is_leaving_after_session=False).order_by(
-            'joined_on', 'pk').values_list('member_id', flat=True))
-
     def is_on_roster(self, member):
         return member is not None and self.roster.filter(member=member).exists()
 
@@ -3066,13 +3293,24 @@ class BoxLeague(models.Model):
                 if name
             ])
 
-    def join(self, member):
+    def get_required_deck_count(self):
+        return required_lineup_deck_count(self.trade_secrets_template, self.is_lineup_required)
+
+    def get_roster_entry(self, member):
+        if member is None:
+            return None
+        return self.roster.filter(member=member).first()
+
+    def join(self, member, next_lineup=None):
         self._ensure_playgroup_member(member)
         with self._locked():
             if self.roster.filter(member=member).exists():
                 raise BoxLeagueRuleViolation(
                     _('%(name)s is already in this league.') % {'name': member})
-            BoxLeagueMember.objects.create(league=self, member=member)
+            roster_entry = BoxLeagueMember.objects.create(league=self, member=member)
+            if next_lineup is not None:
+                self._ensure_lineup_size(next_lineup, self.get_required_deck_count())
+                roster_entry.replace_next_lineup(next_lineup)
             proposal = self.get_proposed_session()
             if proposal:
                 self._place_in_smallest_bottom_box(proposal, member)
@@ -3083,33 +3321,79 @@ class BoxLeague(models.Model):
             if roster_entry is None:
                 raise BoxLeagueRuleViolation(
                     _('%(name)s is not in this league.') % {'name': member})
-            for session in self.sessions.exclude(status=BoxLeagueSession.SessionStatuses.COMPLETED):
-                self._remove_from_session(session, member)
+            BoxAssignment.objects.filter(
+                session__league=self, session__status=BoxLeagueSession.SessionStatuses.PROPOSED, member=member
+            ).delete()
             roster_entry.delete()
 
-    def opt_out_of_next_session(self, member):
+    def submit_next_lineup(self, member, lineup):
         with self._locked():
-            roster_entry = self._require_roster_entry(member)
-            active_session = self.get_active_session()
-            if active_session is None or not active_session.assignments.filter(member=member).exists():
+            roster_entry = self.get_roster_entry(member)
+            if roster_entry is None:
                 raise BoxLeagueRuleViolation(
-                    _('%(name)s is not playing in the current session. Leave the league instead.') % {'name': member})
-            roster_entry.is_leaving_after_session = True
-            roster_entry.save(update_fields=['is_leaving_after_session'])
-            proposal = self.get_proposed_session()
-            if proposal:
-                self._remove_from_session(proposal, member)
+                    _('%(name)s is not in this league.') % {'name': member})
+            self._ensure_lineup_size(lineup, self.get_required_deck_count())
+            roster_entry.replace_next_lineup(lineup)
 
-    def opt_back_in(self, member):
+    def submit_session_lineup(self, member, lineup):
         with self._locked():
-            roster_entry = self._require_roster_entry(member)
-            if not roster_entry.is_leaving_after_session:
-                return
-            roster_entry.is_leaving_after_session = False
-            roster_entry.save(update_fields=['is_leaving_after_session'])
-            proposal = self.get_proposed_session()
-            if proposal:
-                self._place_at_earned_level(proposal, member)
+            session = self.get_active_session()
+            assignment = session.assignments.filter(member=member).first() if session else None
+            if assignment is None or assignment.is_dropped():
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s is not playing in the current session.') % {'name': member})
+            if assignment.is_lineup_locked():
+                raise BoxLeagueRuleViolation(
+                    _('Your decks are locked for this session because a Trade Secrets match has started.'))
+            self._ensure_lineup_size(lineup, session.get_required_deck_count())
+            assignment.replace_lineup(lineup)
+
+    def open_match_session(self, box_match, acting_user):
+        self._ensure_participant_or_organizer(box_match.match, acting_user)
+        with self._locked():
+            box_match = BoxMatch.objects.select_related(
+                'match__player_one__user', 'match__player_two__user', 'match__result',
+                'box__session__trade_secrets_template', 'trade_secrets_session',
+            ).get(pk=box_match.pk, box__session__league=self)
+            if box_match.trade_secrets_session_id is not None:
+                return box_match.trade_secrets_session
+            session = box_match.box.session
+            if not session.is_active():
+                raise BoxLeagueRuleViolation(
+                    _('Trade Secrets matches can only be started while the session is active.'))
+            if session.trade_secrets_template_id is None:
+                raise BoxLeagueRuleViolation(
+                    _('This session does not use Trade Secrets.'))
+            if box_match.match.has_result():
+                raise BoxLeagueRuleViolation(
+                    _('This match already has a result.'))
+            members_missing_lineup = session.get_members_missing_lineup(box_match.match)
+            if members_missing_lineup:
+                raise BoxLineupMissing(members_missing_lineup)
+            box_match.trade_secrets_session = TradeSecretsSession.create_for_players(
+                session.trade_secrets_template,
+                host=box_match.match.player_one.user,
+                guest=box_match.match.player_two.user,
+                lineups_by_seat=session.get_preloaded_lineups_by_seat(box_match.match),
+            )
+            box_match.save(update_fields=['trade_secrets_session'])
+            return box_match.trade_secrets_session
+
+    def drop_from_session(self, member, acting_user):
+        with self._locked():
+            session = self.get_active_session()
+            assignment = session.assignments.filter(member=member).first() if session else None
+            if assignment is None:
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s is not playing in the current session.') % {'name': member})
+            if assignment.is_dropped():
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s has already dropped from this session.') % {'name': member})
+            assignment.dropped_on = timezone.now()
+            assignment.save(update_fields=['dropped_on'])
+            for match in self.get_unplayed_matches_involving(session, member):
+                MatchResult.objects.create(
+                    match=match, winner=match.get_opponent(member), is_forfeit=True, recorded_by=acting_user)
 
     def assign_to_box(self, member, box):
         self._ensure_playgroup_member(member)
@@ -3118,6 +3402,9 @@ class BoxLeague(models.Model):
             BoxLeagueMember.objects.get_or_create(league=self, member=member)
             assignment = session.assignments.filter(
                 member=member).select_related('box').first()
+            if assignment and assignment.is_dropped():
+                raise BoxLeagueRuleViolation(
+                    _('%(name)s has dropped from this session and cannot be moved.') % {'name': member})
             if assignment and assignment.box_id == box.pk:
                 return
             if assignment:
@@ -3125,21 +3412,12 @@ class BoxLeague(models.Model):
                 assignment.box = box
                 assignment.save(update_fields=['box'])
             else:
-                BoxAssignment.objects.create(
+                assignment = BoxAssignment.objects.create(
                     session=session, box=box, member=member)
-            if session.is_proposed():
-                self.roster.filter(member=member).update(
-                    is_leaving_after_session=False)
+                if session.is_active():
+                    self._move_next_lineup_into(assignment, session.get_required_deck_count())
             if session.is_active():
                 self._create_missing_matches(session, box, member)
-
-    def remove_from_session(self, member, session):
-        with self._locked():
-            session = self._require_open_session(session)
-            if not session.assignments.filter(member=member).exists():
-                raise BoxLeagueRuleViolation(
-                    _('%(name)s is not in this session.') % {'name': member})
-            self._remove_from_session(session, member)
 
     def plan_next_session(self):
         with self._locked():
@@ -3153,46 +3431,48 @@ class BoxLeague(models.Model):
                 status=BoxLeagueSession.SessionStatuses.PROPOSED,
                 result_fingerprint=active_session.get_result_fingerprint() if active_session else '',
             )
-            self._fill_proposal(proposal, active_session,
-                                self.get_returning_member_ids())
+            self._fill_proposal(proposal)
             return proposal
 
     def rebalance_proposal(self):
         with self._locked():
             proposal = self._require_proposal()
             active_session = self.get_active_session()
-            participating_member_ids = self._placed_member_ids(proposal)
-            proposal.boxes.all().delete()
+            proposal.assignments.all().delete()
             proposal.result_fingerprint = active_session.get_result_fingerprint(
             ) if active_session else ''
             proposal.save(update_fields=['result_fingerprint'])
-            self._fill_proposal(proposal, active_session,
-                                participating_member_ids)
-
-    def resize_proposal(self, box_count):
-        if box_count < 1:
-            raise BoxLeagueRuleViolation(
-                _('A session needs at least one box.'))
-        with self._locked():
-            proposal = self._require_proposal()
-            placed_member_ids = self._placed_member_ids(proposal)
-            proposal.boxes.all().delete()
-            proposal.box_count = box_count
-            proposal.save(update_fields=['box_count'])
-            self._fill_proposal(
-                proposal, self.get_active_session(), placed_member_ids)
+            self._fill_proposal(proposal)
 
     def add_box(self, session, level):
         with self._locked():
             session = self._require_open_session(session)
-            bottom_level = session.boxes.aggregate(
+            bottom_level = session.tiers.aggregate(
                 bottom=models.Max('level'))['bottom'] or 0
             if not 1 <= level <= bottom_level + 1:
                 raise BoxLeagueRuleViolation(
                     _('Choose an existing tier or a new bottom tier.'))
-            last_ordinal = session.boxes.filter(level=level).aggregate(
+            tier, _created = BoxSessionTier.objects.get_or_create(
+                session=session, level=level, defaults={'name': self.get_tier_name(level)})
+            last_ordinal = tier.boxes.aggregate(
                 last=models.Max('ordinal'))['last'] or 0
-            return Box.objects.create(session=session, level=level, ordinal=last_ordinal + 1)
+            return Box.objects.create(
+                session=session,
+                tier=tier,
+                ordinal=last_ordinal + 1,
+                name=first_unused_box_name(set(tier.boxes.values_list('name', flat=True))),
+                promotion_count=self.promotion_count,
+                relegation_count=self.relegation_count,
+            )
+
+    def rename_tier(self, session, level, name):
+        with self._locked():
+            session = self._require_open_session(session)
+            tier = session.tiers.filter(level=level).first()
+            if tier is None:
+                raise BoxLeagueRuleViolation(_('That tier is not in this session.'))
+            tier.name = name
+            tier.save(update_fields=['name'])
 
     def remove_box(self, box):
         with self._locked():
@@ -3209,7 +3489,10 @@ class BoxLeague(models.Model):
         with self._locked():
             self._require_proposal().delete()
 
-    def start_session(self, starts_on, ends_on):
+    def start_session(self, starts_on, ends_on, trade_secrets_template=None, is_lineup_required=False):
+        if is_lineup_required and trade_secrets_template is None:
+            raise BoxLeagueRuleViolation(
+                _('Choose a Trade Secrets template to require decks.'))
         if ends_on < starts_on:
             raise BoxLeagueRuleViolation(
                 _('The session must end on or after its start date.'))
@@ -3219,6 +3502,7 @@ class BoxLeague(models.Model):
                 raise BoxLeagueRuleViolation(
                     _('Place at least one player before starting the session.'))
             proposal.boxes.filter(assignments__isnull=True).delete()
+            proposal.tiers.filter(boxes__isnull=True).delete()
             self.sessions.filter(
                 status=BoxLeagueSession.SessionStatuses.ACTIVE
             ).update(status=BoxLeagueSession.SessionStatuses.COMPLETED)
@@ -3226,14 +3510,19 @@ class BoxLeague(models.Model):
             proposal.starts_on = starts_on
             proposal.ends_on = ends_on
             proposal.started_on = timezone.now()
+            proposal.trade_secrets_template = trade_secrets_template
+            proposal.is_lineup_required = is_lineup_required
             proposal.save()
             for box in proposal.boxes.all():
                 self._create_round_robin(box)
-            self.roster.filter(is_leaving_after_session=True).delete()
+            required_deck_count = proposal.get_required_deck_count()
+            for assignment in proposal.assignments.all():
+                self._move_next_lineup_into(assignment, required_deck_count)
             return proposal
 
-    def record_result(self, box_match, winner, recorded_by):
+    def record_result(self, box_match, winner, recorded_by, is_forfeit=False):
         self._ensure_participant_or_organizer(box_match.match, recorded_by)
+        self._ensure_forfeit_has_winner(winner, is_forfeit)
         with self._locked():
             box_match = self._reload_box_match_in_active_session(box_match)
             if box_match.match.has_result():
@@ -3241,17 +3530,18 @@ class BoxLeague(models.Model):
                     _('This match already has a result.'))
             self._ensure_winner_in_match(box_match.match, winner)
             MatchResult.objects.create(
-                match=box_match.match, winner=winner, recorded_by=recorded_by)
+                match=box_match.match, winner=winner, is_forfeit=is_forfeit, recorded_by=recorded_by)
 
-    def change_result(self, box_match, winner, acting_user):
+    def change_result(self, box_match, winner, acting_user, is_forfeit=False):
         if not self.is_organizer(acting_user):
             raise PermissionDenied
+        self._ensure_forfeit_has_winner(winner, is_forfeit)
         with self._locked():
             box_match = self._reload_box_match_in_active_session(box_match)
             self._ensure_winner_in_match(box_match.match, winner)
             MatchResult.objects.update_or_create(
                 match=box_match.match,
-                defaults={'winner': winner, 'recorded_by': acting_user},
+                defaults={'winner': winner, 'is_forfeit': is_forfeit, 'recorded_by': acting_user},
             )
 
     def clear_result(self, box_match, acting_user):
@@ -3262,7 +3552,14 @@ class BoxLeague(models.Model):
             if not box_match.match.has_result():
                 raise BoxLeagueRuleViolation(
                     _('This match has no result to clear.'))
+            if self.involves_dropped_player(box_match):
+                raise BoxLeagueRuleViolation(
+                    _('A player in this match has dropped from the session. Change the result instead.'))
             box_match.match.result.delete()
+
+    def involves_dropped_player(self, box_match):
+        return box_match.box.session.assignments.filter(
+            member_id__in=box_match.match.player_ids, dropped_on__isnull=False).exists()
 
     @contextmanager
     def _locked(self):
@@ -3270,23 +3567,85 @@ class BoxLeague(models.Model):
             BoxLeague.objects.select_for_update().get(pk=self.pk)
             yield
 
+    def _move_next_lineup_into(self, assignment, required_deck_count):
+        roster_entry = self.get_roster_entry(assignment.member)
+        if required_deck_count is None or roster_entry is None:
+            return
+        next_lineup_decks = list(roster_entry.next_lineup_decks.all())
+        if len(next_lineup_decks) != required_deck_count:
+            return
+        assignment.replace_lineup(as_box_lineup(next_lineup_decks))
+        roster_entry.next_lineup_decks.all().delete()
+
+    @staticmethod
+    def _ensure_lineup_size(lineup, required_deck_count):
+        if required_deck_count is None:
+            raise BoxLeagueRuleViolation(_('Decks are not being collected right now.'))
+        if len(lineup.deck_ids) != required_deck_count:
+            raise BoxLeagueRuleViolation(
+                _('Submit exactly %(count)s decks.') % {'count': required_deck_count})
+
     def _next_session_number(self):
         latest_number = self.sessions.aggregate(
             latest=models.Max('number'))['latest'] or 0
         return latest_number + 1
 
-    def _placed_member_ids(self, proposal, including=None):
-        placed_member_ids = set(
-            proposal.assignments.values_list('member_id', flat=True))
-        if including is not None:
-            placed_member_ids.add(including.pk)
-        return [
-            member_id for member_id in self.get_roster_member_ids()
-            if member_id in placed_member_ids
-        ]
+    def _fill_proposal(self, proposal):
+        previous_session = proposal.get_previous_session()
+        participating_member_ids = self.get_roster_member_ids()
+        if not proposal.boxes.exists():
+            proposal.tiers.all().delete()
+            if previous_session:
+                self._copy_shape(previous_session, proposal)
+            else:
+                self._create_starting_shape(proposal, len(participating_member_ids))
+        if previous_session:
+            self._place_by_movement(proposal, previous_session, participating_member_ids)
+        else:
+            self._place_evenly(proposal, participating_member_ids)
 
-    def _next_session_order(self, active_session, participating_member_ids):
-        completed_boxes = active_session.get_completed_boxes() if active_session else []
+    def _create_starting_shape(self, proposal, player_count):
+        if not player_count:
+            return
+        tier_box_counts = usable_tier_box_counts(
+            self.tier_box_counts_for(self.suggested_box_count(player_count)), player_count)
+        tier_names_by_level = self.get_tier_names_by_level()
+        for level, boxes_on_level in enumerate(tier_box_counts, start=1):
+            tier = BoxSessionTier.objects.create(
+                session=proposal, level=level, name=self.get_tier_name(level, tier_names_by_level))
+            is_bottom_level = level == len(tier_box_counts)
+            relegation_count = self.relegation_count if is_bottom_level else relegations_from_box(
+                self.relegation_count, boxes_on_level, tier_box_counts[level])
+            Box.objects.bulk_create([
+                Box(
+                    session=proposal,
+                    tier=tier,
+                    ordinal=position,
+                    name=default_box_name(position),
+                    promotion_count=self.promotion_count,
+                    relegation_count=relegation_count,
+                )
+                for position in range(1, boxes_on_level + 1)
+            ])
+
+    def _copy_shape(self, source_session, proposal):
+        for source_tier in source_session.tiers.prefetch_related('boxes'):
+            tier = BoxSessionTier.objects.create(
+                session=proposal, level=source_tier.level, name=source_tier.name)
+            Box.objects.bulk_create([
+                Box(
+                    session=proposal,
+                    tier=tier,
+                    ordinal=source_box.ordinal,
+                    name=source_box.name,
+                    promotion_count=source_box.promotion_count,
+                    relegation_count=source_box.relegation_count,
+                )
+                for source_box in source_tier.boxes.all()
+            ])
+
+    def _place_by_movement(self, proposal, previous_session, participating_member_ids):
+        completed_boxes = previous_session.get_completed_boxes()
         participating = set(participating_member_ids)
         departing_member_ids = [
             member_id
@@ -3294,27 +3653,33 @@ class BoxLeague(models.Model):
             for member_id in completed_box.ranked_member_ids
             if member_id not in participating
         ]
-        return next_session_order(
+        members_by_level = next_session_members_by_level(
             completed_boxes,
-            self.promotion_count,
-            self.relegation_count,
             departing_member_ids,
             participating_member_ids,
+            previous_session.get_dropped_member_ids(),
         )
+        boxes_by_level = proposal.get_boxes_by_level()
+        member_ids_by_level = place_into_shape(
+            members_by_level, {level: len(boxes) for level, boxes in boxes_by_level.items()})
+        for level, member_ids_by_box in member_ids_by_level.items():
+            for box, member_ids in zip(boxes_by_level[level], member_ids_by_box):
+                self._assign_members(proposal, box, member_ids)
 
-    def _fill_proposal(self, proposal, active_session, participating_member_ids):
-        ordered_member_ids = self._next_session_order(
-            active_session, participating_member_ids)
-        box_count = proposal.box_count or self.suggested_box_count(
-            len(ordered_member_ids))
-        tier_box_counts = self.tier_box_counts_for(box_count)
+    def _place_evenly(self, proposal, ordered_member_ids):
+        boxes_by_level = proposal.get_boxes_by_level()
+        occupied_levels = sorted(boxes_by_level)
+        tier_box_counts = [len(boxes_by_level[level]) for level in occupied_levels]
         for proposed_box in place_into_boxes(ordered_member_ids, tier_box_counts):
-            box = Box.objects.create(
-                session=proposal, level=proposed_box.level, ordinal=proposed_box.ordinal)
-            BoxAssignment.objects.bulk_create([
-                BoxAssignment(session=proposal, box=box, member_id=member_id)
-                for member_id in proposed_box.member_ids
-            ])
+            box = boxes_by_level[occupied_levels[proposed_box.level - 1]][proposed_box.ordinal - 1]
+            self._assign_members(proposal, box, proposed_box.member_ids)
+
+    @staticmethod
+    def _assign_members(proposal, box, member_ids):
+        BoxAssignment.objects.bulk_create([
+            BoxAssignment(session=proposal, box=box, member_id=member_id)
+            for member_id in member_ids
+        ])
 
     def _create_round_robin(self, box):
         member_ids = list(box.assignments.order_by(
@@ -3323,8 +3688,8 @@ class BoxLeague(models.Model):
             self._create_box_match(box, player_one_id, player_two_id)
 
     def _create_missing_matches(self, session, box, member):
-        opponent_ids = box.assignments.exclude(
-            member=member).order_by('pk').values_list('member_id', flat=True)
+        opponent_ids = box.assignments.exclude(member=member).filter(
+            dropped_on__isnull=True).order_by('pk').values_list('member_id', flat=True)
         session_matches = Match.objects.filter(box_match__box__session=session)
         already_paired_ids = set(
             session_matches.filter(player_one=member).values_list(
@@ -3343,46 +3708,21 @@ class BoxLeague(models.Model):
         BoxMatch.objects.create(box=box, match=match)
 
     def _place_in_smallest_bottom_box(self, proposal, member):
-        self._place_in_smallest_box(proposal, member, proposal.boxes.all())
-
-    def _place_at_earned_level(self, proposal, member):
-        earned_level = self._earned_level_in(proposal, member)
-        boxes_on_earned_level = proposal.boxes.filter(level=earned_level)
-        if earned_level is None or not boxes_on_earned_level.exists():
-            self._place_in_smallest_bottom_box(proposal, member)
-            return
-        self._place_in_smallest_box(proposal, member, boxes_on_earned_level)
-
-    def _earned_level_in(self, proposal, member):
-        preview_boxes = [
-            CompletedBox(level, ordinal, [])
-            for level, ordinal in proposal.boxes.values_list('level', 'ordinal')
-        ]
-        if not preview_boxes:
-            return None
-        ordered_member_ids = self._next_session_order(
-            self.get_active_session(), self._placed_member_ids(proposal, including=member))
-        placements = place_into_boxes(
-            ordered_member_ids, boxes_per_level_of(preview_boxes))
-        return next(
-            (placement.level for placement in placements if member.pk in placement.member_ids), None)
-
-    def _place_in_smallest_box(self, proposal, member, candidate_boxes):
-        smallest_box = candidate_boxes.annotate(
+        bottom_level_boxes = proposal.boxes.annotate(
             player_count=Count('assignments')
-        ).order_by('-level', 'player_count', 'ordinal').first()
-        if smallest_box is None or proposal.assignments.filter(member=member).exists():
+        ).order_by('-tier__level', 'player_count', 'ordinal')
+        smallest_bottom_box = bottom_level_boxes.first()
+        if smallest_bottom_box is None or proposal.assignments.filter(member=member).exists():
             return
         BoxAssignment.objects.create(
-            session=proposal, box=smallest_box, member=member)
+            session=proposal, box=smallest_bottom_box, member=member)
 
-    def _remove_from_session(self, session, member):
-        assignment = session.assignments.filter(
-            member=member).select_related('box').first()
-        if assignment is None:
-            return
-        self._delete_unplayed_matches(assignment.box, member)
-        assignment.delete()
+    def get_unplayed_matches_involving(self, session, member):
+        return Match.objects.filter(
+            box_match__box__session=session, result__isnull=True
+        ).filter(
+            Q(player_one=member) | Q(player_two=member)
+        ).select_related('player_one', 'player_two')
 
     def _delete_unplayed_matches(self, box, member):
         Match.objects.filter(
@@ -3396,13 +3736,6 @@ class BoxLeague(models.Model):
         if proposal is None:
             raise BoxLeagueRuleViolation(_('There is no session preview.'))
         return proposal
-
-    def _require_roster_entry(self, member):
-        roster_entry = self.roster.filter(member=member).first()
-        if roster_entry is None:
-            raise BoxLeagueRuleViolation(
-                _('%(name)s is not in this league.') % {'name': member})
-        return roster_entry
 
     def _require_open_session(self, session):
         if session.league_id != self.pk:
@@ -3432,6 +3765,11 @@ class BoxLeague(models.Model):
                                 match.player_two.user_id)
         if user.pk not in participant_user_ids and not self.is_organizer(user):
             raise PermissionDenied
+
+    @staticmethod
+    def _ensure_forfeit_has_winner(winner, is_forfeit):
+        if is_forfeit and winner is None:
+            raise BoxLeagueRuleViolation(_('A forfeit needs a winner.'))
 
     @staticmethod
     def _ensure_winner_in_match(match, winner):
@@ -3467,7 +3805,6 @@ class BoxLeagueMember(models.Model):
     member = models.ForeignKey(
         PlaygroupMember, on_delete=models.CASCADE, related_name='box_league_entries')
     joined_on = models.DateTimeField(auto_now_add=True)
-    is_leaving_after_session = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['joined_on', 'pk']
@@ -3478,6 +3815,16 @@ class BoxLeagueMember(models.Model):
 
     def __str__(self):
         return f'{self.league} - {self.member}'
+
+    def replace_next_lineup(self, lineup):
+        with transaction.atomic():
+            self.next_lineup_decks.all().delete()
+            BoxLeagueMemberDeck.objects.bulk_create(
+                BoxLeagueMemberDeck(
+                    roster_entry=self, deck_id=deck_id,
+                    source_version=lineup.source_version, sort_order=sort_order)
+                for sort_order, deck_id in enumerate(lineup.deck_ids)
+            )
 
 
 class BoxLeagueSession(models.Model):
@@ -3497,9 +3844,10 @@ class BoxLeagueSession(models.Model):
     started_on = models.DateTimeField(default=None, null=True, blank=True)
     result_fingerprint = models.CharField(
         max_length=64, default='', blank=True)
-    box_count = models.PositiveSmallIntegerField(
-        default=None, null=True, blank=True,
-        help_text=_('Set when an organizer chooses the number of boxes; otherwise it follows the target box size.'))
+    trade_secrets_template = models.ForeignKey(
+        'trade_secrets.SessionTemplate', on_delete=models.RESTRICT, related_name='box_league_sessions',
+        default=None, null=True, blank=True)
+    is_lineup_required = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['number']
@@ -3524,11 +3872,88 @@ class BoxLeagueSession(models.Model):
     def is_completed(self):
         return self.status == self.SessionStatuses.COMPLETED
 
+    def get_required_deck_count(self):
+        return required_lineup_deck_count(self.trade_secrets_template, self.is_lineup_required)
+
+    def get_complete_lineups_by_member_id(self, member_ids=None):
+        required_deck_count = self.get_required_deck_count()
+        if required_deck_count is None:
+            return {}
+        assignments = self.assignments.prefetch_related(
+            'lineup_decks__deck__set', 'lineup_decks__deck__house_1', 'lineup_decks__deck__house_2',
+            'lineup_decks__deck__house_3', 'lineup_decks__source_version')
+        if member_ids is not None:
+            assignments = assignments.filter(member_id__in=member_ids)
+        lineup_decks_by_member_id = {
+            assignment.member_id: list(assignment.lineup_decks.all()) for assignment in assignments}
+        return {
+            member_id: lineup_decks
+            for member_id, lineup_decks in lineup_decks_by_member_id.items()
+            if len(lineup_decks) == required_deck_count
+        }
+
+    def get_members_missing_lineup(self, match):
+        if self.get_required_deck_count() is None:
+            return []
+        complete_lineups_by_member_id = self.get_complete_lineups_by_member_id(match.player_ids)
+        return [
+            member for member in (match.player_one, match.player_two)
+            if member.pk not in complete_lineups_by_member_id
+        ]
+
+    def get_preloaded_lineups_by_seat(self, match):
+        complete_lineups_by_member_id = self.get_complete_lineups_by_member_id(match.player_ids)
+        member_ids_by_seat = {Seat.HOST: match.player_one_id, Seat.GUEST: match.player_two_id}
+        return {
+            seat: PreloadedLineup(*as_box_lineup(complete_lineups_by_member_id[member_id]))
+            for seat, member_id in member_ids_by_seat.items()
+            if member_id in complete_lineups_by_member_id
+        }
+
     def get_previous_session(self):
         return self.league.sessions.filter(number__lt=self.number).order_by('-number').first()
 
     def get_next_session(self):
         return self.league.sessions.filter(number__gt=self.number).order_by('number').first()
+
+    def get_dropped_member_ids(self):
+        return set(self.assignments.filter(dropped_on__isnull=False).values_list('member_id', flat=True))
+
+    def get_leaving_member_ids(self):
+        if not self.is_active():
+            return set()
+        assigned_member_ids = set(self.assignments.values_list('member_id', flat=True))
+        return assigned_member_ids - set(self.league.get_roster_member_ids())
+
+    def get_boxes_by_level(self):
+        boxes_by_level = {}
+        for box in self.boxes.all():
+            boxes_by_level.setdefault(box.level, []).append(box)
+        return boxes_by_level
+
+    def get_box_names_by_id(self):
+        return {
+            box.pk: box_display_name(box.tier.name, box.name, len(boxes_on_level))
+            for boxes_on_level in self.get_boxes_by_level().values()
+            for box in boxes_on_level
+        }
+
+    def get_player_origins_by_member_id(self):
+        previous_session = self.get_previous_session()
+        previous_box_names_by_id = previous_session.get_box_names_by_id() if previous_session else {}
+        previous_placements_by_member_id = {
+            member_id: (previous_box_names_by_id[box_id], dropped_on is not None)
+            for member_id, box_id, dropped_on in (
+                previous_session.assignments.values_list('member_id', 'box_id', 'dropped_on')
+                if previous_session else [])
+        }
+        earlier_member_ids = set(BoxAssignment.objects.filter(
+            session__league=self.league, session__number__lt=self.number
+        ).values_list('member_id', flat=True))
+        return {
+            member_id: BoxPlayerOrigin(*previous_placements_by_member_id.get(member_id, (None, False)))
+            for member_id in earlier_member_ids
+        }
 
     def get_result_fingerprint(self):
         results = sorted(MatchResult.objects.filter(
@@ -3536,7 +3961,10 @@ class BoxLeagueSession(models.Model):
         ).values_list('match_id', 'winner_id'))
         assignments = sorted(
             self.assignments.values_list('box_id', 'member_id'))
-        return hashlib.sha256(repr((results, assignments)).encode()).hexdigest()
+        dropped_member_ids = sorted(self.get_dropped_member_ids())
+        roster_member_ids = sorted(self.league.get_roster_member_ids())
+        return hashlib.sha256(
+            repr((results, assignments, dropped_member_ids, roster_member_ids)).encode()).hexdigest()
 
     def is_stale_proposal(self):
         if not self.is_proposed():
@@ -3547,27 +3975,31 @@ class BoxLeagueSession(models.Model):
 
     def get_completed_boxes(self):
         return [
-            CompletedBox(box.level, box.ordinal, [
-                         player.member_id for player in ranked_players])
+            CompletedBox(
+                box.level, box.ordinal, [player.member_id for player in ranked_players],
+                box.promotion_count, box.relegation_count)
             for box, ranked_players, _box_matches in self._rank_boxes()
         ]
 
     def get_box_summaries(self, viewer_member=None):
-        tier_names_by_level = self.league.get_tier_names_by_level()
         ranked_boxes = self._rank_boxes()
-        boxes_per_level = boxes_per_level_of(
-            [CompletedBox(box.level, box.ordinal, [])
-             for box, _ranked, _matches in ranked_boxes]
-        ) if ranked_boxes else []
+        boxes = [box for box, _ranked, _matches in ranked_boxes]
+        occupied_levels = occupied_levels_of(boxes)
+        boxes_on_level = Counter(box.level for box in boxes)
         members_by_id = {
             assignment.member_id: assignment.member
             for assignment in self.assignments.select_related('member__user__pmc_profile__avatar')
         }
+        dropped_member_ids = self.get_dropped_member_ids()
+        leaving_member_ids = self.get_leaving_member_ids() - dropped_member_ids
         summaries = []
         for box, ranked_players, box_matches in ranked_boxes:
-            promoted_count, relegated_count = movement_for_box(
-                len(ranked_players), box.level, boxes_per_level,
-                self.league.promotion_count, self.league.relegation_count)
+            promoted_member_ids, relegated_member_ids = box_movement(
+                [player.member_id for player in ranked_players
+                 if player.member_id not in dropped_member_ids | leaving_member_ids],
+                box.promotion_count, box.relegation_count,
+                has_tier_above=box.level > occupied_levels[0],
+                has_tier_below=box.level < occupied_levels[-1])
             show_zones = not self.is_proposed()
             standings = [
                 BoxStanding(
@@ -3578,21 +4010,16 @@ class BoxLeagueSession(models.Model):
                     ties=player.ties,
                     losses=player.losses,
                     points=player.points,
-                    is_promoted=show_zones and player.rank <= promoted_count,
-                    is_relegated=show_zones and player.rank > len(
-                        ranked_players) - relegated_count,
+                    is_promoted=show_zones and player.member_id in promoted_member_ids,
+                    is_relegated=show_zones and player.member_id in relegated_member_ids,
+                    is_dropped=player.member_id in dropped_member_ids,
+                    is_leaving=player.member_id in leaving_member_ids,
                 )
                 for player in ranked_players
             ]
-            position_in_level = sum(
-                1 for earlier_summary in summaries if earlier_summary.box.level == box.level) + 1
             summaries.append(BoxSummary(
                 box=box,
-                name=box_display_name(
-                    self.league.get_tier_name(box.level, tier_names_by_level),
-                    position_in_level,
-                    boxes_per_level[box.level - 1],
-                ),
+                name=box_display_name(box.tier.name, box.name, boxes_on_level[box.level]),
                 standings=standings,
                 box_matches=box_matches,
                 is_viewer_box=viewer_member is not None and any(
@@ -3632,22 +4059,56 @@ class BoxLeagueSession(models.Model):
         return ranked_boxes
 
 
-class Box(models.Model):
+class BoxSessionTier(models.Model):
     session = models.ForeignKey(
-        BoxLeagueSession, on_delete=models.CASCADE, related_name='boxes')
+        BoxLeagueSession, on_delete=models.CASCADE, related_name='tiers')
     level = models.PositiveSmallIntegerField()
-    ordinal = models.PositiveSmallIntegerField()
+    name = models.CharField(max_length=50)
 
     class Meta:
-        verbose_name_plural = 'Boxes'
-        ordering = ['level', 'ordinal']
+        ordering = ['level']
         constraints = [
-            UniqueConstraint(fields=['session', 'level', 'ordinal'],
-                             name='unique_box_position_per_session'),
+            UniqueConstraint(fields=['session', 'level'],
+                             name='unique_box_session_tier_level'),
         ]
 
     def __str__(self):
-        return f'{self.session} - Level {self.level} Box {self.ordinal}'
+        return f'{self.session} - {self.name}'
+
+
+class BoxManager(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().select_related('tier')
+
+
+class Box(models.Model):
+    session = models.ForeignKey(
+        BoxLeagueSession, on_delete=models.CASCADE, related_name='boxes')
+    tier = models.ForeignKey(
+        BoxSessionTier, on_delete=models.CASCADE, related_name='boxes')
+    ordinal = models.PositiveSmallIntegerField()
+    name = models.CharField(max_length=50, default='A')
+    promotion_count = models.PositiveSmallIntegerField(
+        default=1, help_text=_('How many players move up from this box.'))
+    relegation_count = models.PositiveSmallIntegerField(
+        default=1, help_text=_('How many players move down from this box.'))
+
+    objects = BoxManager()
+
+    class Meta:
+        verbose_name_plural = 'Boxes'
+        ordering = ['tier__level', 'ordinal']
+        constraints = [
+            UniqueConstraint(fields=['tier', 'ordinal'],
+                             name='unique_box_ordinal_per_tier'),
+        ]
+
+    def __str__(self):
+        return f'{self.session} - {self.tier.name} {self.name}'
+
+    @property
+    def level(self):
+        return self.tier.level
 
     def tiebreak_key(self, member_id):
         return hashlib.sha256(f'{self.pk}:{member_id}'.encode()).hexdigest()
@@ -3660,6 +4121,7 @@ class BoxAssignment(models.Model):
         Box, on_delete=models.CASCADE, related_name='assignments')
     member = models.ForeignKey(
         PlaygroupMember, on_delete=models.CASCADE, related_name='box_assignments')
+    dropped_on = models.DateTimeField(default=None, null=True, blank=True)
 
     class Meta:
         constraints = [
@@ -3670,15 +4132,93 @@ class BoxAssignment(models.Model):
     def __str__(self):
         return f'{self.box} - {self.member}'
 
+    def is_dropped(self):
+        return self.dropped_on is not None
+
+    def is_lineup_locked(self):
+        return BoxMatch.objects.filter(
+            box__session_id=self.session_id, trade_secrets_session__isnull=False
+        ).filter(
+            Q(match__player_one_id=self.member_id) | Q(match__player_two_id=self.member_id)
+        ).exists()
+
+    def replace_lineup(self, lineup):
+        with transaction.atomic():
+            self.lineup_decks.all().delete()
+            BoxAssignmentDeck.objects.bulk_create(
+                BoxAssignmentDeck(
+                    assignment=self, deck_id=deck_id,
+                    source_version=lineup.source_version, sort_order=sort_order)
+                for sort_order, deck_id in enumerate(lineup.deck_ids)
+            )
+
+
+class BoxLineupDeck(models.Model):
+    deck = models.ForeignKey(
+        'decks.Deck', on_delete=models.PROTECT, related_name='+')
+    source_version = models.ForeignKey(
+        'lineups.LineupVersion', on_delete=models.SET_NULL, related_name='+',
+        default=None, null=True, blank=True)
+    sort_order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        abstract = True
+        ordering = ['sort_order']
+
+
+class BoxLeagueMemberDeck(BoxLineupDeck):
+    roster_entry = models.ForeignKey(
+        BoxLeagueMember, on_delete=models.CASCADE, related_name='next_lineup_decks')
+
+    class Meta(BoxLineupDeck.Meta):
+        constraints = [
+            UniqueConstraint(fields=['roster_entry', 'deck'],
+                             name='unique_box_league_member_deck'),
+        ]
+
+    def __str__(self):
+        return f'{self.roster_entry} - {self.deck}'
+
+
+class BoxAssignmentDeck(BoxLineupDeck):
+    assignment = models.ForeignKey(
+        BoxAssignment, on_delete=models.CASCADE, related_name='lineup_decks')
+
+    class Meta(BoxLineupDeck.Meta):
+        constraints = [
+            UniqueConstraint(fields=['assignment', 'deck'],
+                             name='unique_box_assignment_deck'),
+        ]
+
+    def __str__(self):
+        return f'{self.assignment} - {self.deck}'
+
 
 class BoxMatch(models.Model):
     box = models.ForeignKey(
         Box, on_delete=models.CASCADE, related_name='box_matches')
     match = models.OneToOneField(
         Match, on_delete=models.CASCADE, related_name='box_match')
+    trade_secrets_session = models.OneToOneField(
+        'trade_secrets.Session', on_delete=models.SET_NULL, related_name='box_match',
+        default=None, null=True, blank=True)
 
     class Meta:
         verbose_name_plural = 'Box matches'
 
     def __str__(self):
         return f'{self.box} - {self.match}'
+
+    def get_trade_secrets_winner(self):
+        session = self.trade_secrets_session
+        if session is None:
+            return None
+        player_one_seat = Seat.GUEST if self.match.player_one.user_id == session.guest_id else Seat.HOST
+        games_won_by_seat = trade_secrets_engine.games_won(session.build_engine_state())
+        player_one_wins = games_won_by_seat[player_one_seat]
+        player_two_wins = games_won_by_seat[trade_secrets_engine.opponent_of(player_one_seat)]
+        if player_one_wins > player_two_wins:
+            return self.match.player_one
+        if player_two_wins > player_one_wins:
+            return self.match.player_two
+        return None

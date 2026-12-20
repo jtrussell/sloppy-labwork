@@ -1,0 +1,22 @@
+{% load pmc_extras %}
+{% keychain_box_match_result_url box_match as result_url %}
+{% with match=box_match.match box_session=box_match.box.session %}
+<div class="ts-tournament">
+  <div class="ts-tournament__panel surface">
+    <div class="ts-tournament__body">
+      <p class="ts-tournament__title">{{ box_session.league.name }}</p>
+      <p class="ts-tournament__meta">Box league · Session {{ box_session.number }}</p>
+      <p class="ts-tournament__status">
+        {% if match.has_result %}
+        {% include "components/icon.html" with name='check' %}<span>Reported: <strong>{% if match.result.is_tie %}Tie{% else %}{{ match.result.winner }} won{% endif %}</strong></span>
+        {% else %}
+        <span class="text-muted">No result reported to the league yet.</span>
+        {% endif %}
+      </p>
+    </div>
+    {% if view.is_player and not match.has_result and box_session.is_active %}
+    <a class="button button-primary" href="{{ result_url }}">Report result</a>
+    {% endif %}
+  </div>
+</div>
+{% endwith %}
