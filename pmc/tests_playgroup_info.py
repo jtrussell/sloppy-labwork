@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
@@ -5,7 +6,8 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from .forms import PlaygroupLinksForm
-from .models import Playgroup, PlaygroupMember, PlaygroupVenue, Venue
+from .models import (
+    Event, EventResult, Playgroup, PlaygroupEvent, PlaygroupJoinRequest, PlaygroupMember, PlaygroupVenue, Venue)
 
 SIMPLE_STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
@@ -169,3 +171,199 @@ class PlaygroupHomeInfoTests(PlaygroupInfoTestBase):
         response = self.client.get(self.home_url)
         self.assertNotContains(response, 'Where We Play')
         self.assertNotContains(response, '<iframe')
+
+    def test_visitor_gets_directions_to_the_primary_venue(self):
+        venue = self.add_primary_venue()
+        self.assertEqual(
+            venue.get_directions_url(),
+            'https://www.google.com/maps/dir/?api=1&destination=12+Archon+Way+Hub+City')
+        response = self.client.get(self.home_url)
+        self.assertContains(response, 'Get Directions')
+        self.assertContains(
+            response, 'href="https://www.google.com/maps/dir/?api=1&amp;destination=12+Archon+Way+Hub+City"')
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES)
+class PlaygroupHomeSharingTests(PlaygroupInfoTestBase):
+    def describe_playgroup(self, description):
+        Playgroup.objects.filter(pk=self.playgroup.pk).update(description=description)
+
+    def test_page_is_titled_with_the_playgroup_name(self):
+        response = self.client.get(self.home_url)
+        self.assertContains(response, '<title>Info Group · KeyChain</title>', html=True)
+        self.assertContains(response, '<meta property="og:title" content="Info Group">', html=True)
+        self.assertContains(
+            response, f'<meta property="og:url" content="http://testserver{self.home_url}">', html=True)
+
+    def test_summary_is_the_description_as_plain_text(self):
+        self.describe_playgroup('# Welcome\n\nWe play **"Archon"** at [the shop](https://example.org) & online.')
+        response = self.client.get(self.home_url)
+        self.assertEqual(response.context['page_summary'], 'Welcome We play "Archon" at the shop & online.')
+        self.assertContains(
+            response,
+            '<meta name="description" content="Welcome We play &quot;Archon&quot; at the shop &amp; online.">',
+            html=True)
+        self.assertContains(
+            response,
+            '<meta property="og:description" content="Welcome We play &quot;Archon&quot; at the shop &amp; online.">',
+            html=True)
+
+    def test_long_summary_is_shortened(self):
+        self.describe_playgroup('KeyForge ' * 100)
+        response = self.client.get(self.home_url)
+        self.assertLessEqual(len(response.context['page_summary']), 200)
+
+    def test_summary_without_a_description_names_the_playgroup(self):
+        response = self.client.get(self.home_url)
+        self.assertEqual(
+            response.context['page_summary'],
+            'Info Group is on KeyChain. See upcoming KeyForge events and join the group.')
+
+    def test_logo_is_the_share_image_only_when_the_playgroup_has_one(self):
+        self.assertNotContains(self.client.get(self.home_url), 'og:image')
+        Playgroup.objects.filter(pk=self.playgroup.pk).update(logo_src='https://example.org/logo.png')
+        self.assertContains(
+            self.client.get(self.home_url),
+            '<meta property="og:image" content="https://example.org/logo.png">', html=True)
+
+    def test_playgroup_without_a_logo_shows_the_placeholder(self):
+        response = self.client.get(self.home_url)
+        self.assertContains(response, f'src="{self.playgroup.get_logo_src()}"')
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES)
+class PlaygroupHomeJoinTests(PlaygroupInfoTestBase):
+    def setUp(self):
+        super().setUp()
+        self.join_url = reverse('pmc-pg-join', kwargs={'slug': self.playgroup.slug})
+        self.visitor = User.objects.create_user(username='Visitor')
+
+    def test_signed_out_visitor_is_asked_to_sign_in(self):
+        response = self.client.get(self.home_url)
+        self.assertContains(
+            response, f'<a href="{self.join_url}" class="btn btn--solid">Sign in to join</a>', html=True)
+
+    def test_signed_out_visitor_gets_no_links_to_member_pages(self):
+        response = self.client.get(self.home_url)
+        self.assertContains(response, '2 Members')
+        self.assertNotContains(
+            response, f'<a href="{reverse("pmc-pg-members", kwargs={"slug": self.playgroup.slug})}">')
+        self.assertNotContains(
+            response, f'<a href="{reverse("pmc-pg-events", kwargs={"slug": self.playgroup.slug})}">')
+
+    def test_signed_in_visitor_can_request_to_join(self):
+        self.client.force_login(self.visitor)
+        response = self.client.get(self.home_url)
+        self.assertContains(
+            response, f'<a href="{self.join_url}" class="btn btn--solid">Request to join</a>', html=True)
+
+    def test_visitor_with_a_pending_request_sees_that_it_is_pending(self):
+        PlaygroupJoinRequest.objects.create(playgroup=self.playgroup, user=self.visitor)
+        self.client.force_login(self.visitor)
+        response = self.client.get(self.home_url)
+        self.assertContains(response, f'<a href="{self.join_url}" class="btn">Request pending</a>', html=True)
+        self.assertNotContains(response, 'Request to join')
+
+    def test_cancelled_request_can_be_made_again(self):
+        PlaygroupJoinRequest.objects.create(
+            playgroup=self.playgroup, user=self.visitor,
+            status=PlaygroupJoinRequest.RequestStatuses.CANCELLED)
+        self.client.force_login(self.visitor)
+        self.assertContains(self.client.get(self.home_url), 'Request to join')
+
+    def test_member_is_not_asked_to_join(self):
+        self.client.force_login(self.player)
+        self.assertNotContains(self.client.get(self.home_url), self.join_url)
+
+    def test_global_playgroup_has_no_join_action(self):
+        Playgroup.objects.filter(pk=self.playgroup.pk).update(is_global=True)
+        self.assertNotContains(self.client.get(self.home_url), self.join_url)
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES)
+class PlaygroupHomeStaffPromptTests(PlaygroupInfoTestBase):
+    def test_staff_are_told_what_the_page_is_missing(self):
+        self.client.force_login(self.organizer)
+        response = self.client.get(self.home_url)
+        self.assertEqual(
+            [str(page_info) for page_info in response.context['missing_page_info']],
+            ['a description', 'a primary venue', 'links to your website or socials'])
+        self.assertContains(response, 'Help visitors get to know Info Group')
+
+    def test_staff_are_only_told_about_what_is_still_missing(self):
+        Playgroup.objects.filter(pk=self.playgroup.pk).update(
+            description='We play on Thursdays.', website_url='https://example.org')
+        self.client.force_login(self.organizer)
+        response = self.client.get(self.home_url)
+        self.assertEqual(
+            [str(page_info) for page_info in response.context['missing_page_info']], ['a primary venue'])
+
+    def test_no_prompt_when_the_page_is_complete(self):
+        self.add_primary_venue()
+        Playgroup.objects.filter(pk=self.playgroup.pk).update(
+            description='We play on Thursdays.', website_url='https://example.org')
+        self.client.force_login(self.organizer)
+        self.assertNotContains(self.client.get(self.home_url), 'Help visitors get to know')
+
+    def test_players_and_visitors_are_not_prompted(self):
+        self.client.force_login(self.player)
+        response = self.client.get(self.home_url)
+        self.assertNotIn('missing_page_info', response.context)
+        self.assertNotContains(response, 'Help visitors get to know')
+        self.client.logout()
+        self.assertNotContains(self.client.get(self.home_url), 'Help visitors get to know')
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES)
+class PlaygroupHomeUpcomingEventTests(PlaygroupInfoTestBase):
+    def add_upcoming_event(self, **event_fields):
+        event = Event.objects.create(
+            name='Store Championship', start_date=date.today() + timedelta(days=7), **event_fields)
+        PlaygroupEvent.objects.create(playgroup=self.playgroup, event=event)
+        return event
+
+    def test_event_shows_its_weekday_and_kind(self):
+        event = self.add_upcoming_event(is_casual=True, is_digital=True)
+        response = self.client.get(self.home_url)
+        self.assertContains(response, f'<span>{event.start_date:%a}</span>', html=True)
+        self.assertContains(response, '<span>Open Play</span>', html=True)
+        self.assertContains(response, '<span>Online</span>', html=True)
+
+    def test_in_person_tournament_is_not_labelled_online(self):
+        self.add_upcoming_event()
+        response = self.client.get(self.home_url)
+        self.assertContains(response, '<span>Tournament</span>', html=True)
+        self.assertNotContains(response, '<span>Online</span>', html=True)
+
+    def test_player_count_is_hidden_until_someone_registers(self):
+        event = self.add_upcoming_event()
+        self.assertNotContains(self.client.get(self.home_url), 'Players')
+        EventResult.objects.create(event=event, user=self.player)
+        self.assertContains(self.client.get(self.home_url), '<span>1 Player</span>', html=True)
+
+    def test_event_open_for_registration_offers_to_register(self):
+        self.add_upcoming_event(is_accepting_registrations=True)
+        self.assertContains(
+            self.client.get(self.home_url), '<span class="btn btn--sm wide-only">Register</span>', html=True)
+
+    def test_event_closed_for_registration_does_not_offer_to_register(self):
+        self.add_upcoming_event()
+        response = self.client.get(self.home_url)
+        self.assertNotContains(response, 'Register')
+        self.assertNotContains(response, 'Open for registration')
+
+    def test_registered_player_sees_that_they_are_registered(self):
+        event = self.add_upcoming_event(is_accepting_registrations=True)
+        EventResult.objects.create(event=event, user=self.player)
+        self.client.force_login(self.player)
+        response = self.client.get(self.home_url)
+        self.assertContains(response, '<span class="chip chip--success wide-only">Registered</span>', html=True)
+        self.assertNotContains(response, '<span class="btn btn--sm wide-only">Register</span>', html=True)
+
+    def test_only_signed_in_visitors_are_linked_to_every_event(self):
+        self.add_upcoming_event()
+        events_url = reverse('pmc-pg-events', kwargs={'slug': self.playgroup.slug})
+        see_all_link = f'<a href="{events_url}" class="section-heading__action">See all</a>'
+        self.assertNotContains(self.client.get(self.home_url), see_all_link, html=True)
+        self.client.force_login(self.player)
+        self.assertContains(self.client.get(self.home_url), see_all_link, html=True)

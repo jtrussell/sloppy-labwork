@@ -22,7 +22,9 @@ from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.translation import gettext_lazy as _
-from django.utils.html import format_html
+from django.utils.html import format_html, strip_tags
+from django.utils.text import Truncator
+from html import unescape
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
@@ -40,6 +42,7 @@ from pmc.forms import PlaygroupMemberForm
 from pmc.forms import LadderForm, LadderAddMemberForm, LadderMoveMemberForm, MatchOutcomeForm
 from pmc.forms import LadderPlayedResultForm
 from pmc.ladder_honors import HONOR_EXPLANATIONS
+from pmc.templatetags.pmc_extras import markdown_sanitized
 from pmc.ladder_notifications import send_test_message as send_ladder_test_message
 from pmc.forms import BoxLeagueForm, BoxLeagueTierNameFormSet, BoxLeagueAddMemberForm
 from pmc.forms import BoxAssignmentForm, BoxSessionStartForm, BoxAddForm, BoxTierRenameForm
@@ -73,6 +76,7 @@ from trade_secrets.deck_sources import (
 LADDERS_NON_MEMBER_MESSAGE = _('Ladders are only available to playgroup members.')
 LADDER_RESULTS_PAGE_SIZE = 25
 BOX_LEAGUES_NON_MEMBER_MESSAGE = _('Box leagues are only available to playgroup members.')
+PLAYGROUP_SUMMARY_MAX_LENGTH = 200
 
 
 def can_access_member_pages(user, slug):
@@ -162,6 +166,14 @@ def redirect_to(request, url):
     return HttpResponseRedirect(url)
 
 
+def playgroup_page_summary(playgroup):
+    if not playgroup.description:
+        return _('%(name)s is on KeyChain. See upcoming KeyForge events and join the group.') % {
+            'name': playgroup.name}
+    description_text = unescape(strip_tags(markdown_sanitized(playgroup.description)))
+    return Truncator(' '.join(description_text.split())).chars(PLAYGROUP_SUMMARY_MAX_LENGTH)
+
+
 class PlaygroupDetail(generic.DetailView):
     model = Playgroup
     template_name = 'pmc/playgroup-detail.html'
@@ -176,8 +188,19 @@ class PlaygroupDetail(generic.DetailView):
             results__finishing_position__isnull=False,
         ).order_by('start_date')
         context['upcoming_events'] = upcoming_events
-        is_member = self.request.user.is_authenticated and self.object.members.filter(
-            user=self.request.user).exists()
+        user = self.request.user
+        viewer_member = self.object.members.filter(user=user).first() if user.is_authenticated else None
+        is_member = viewer_member is not None
+        context['can_join'] = not self.object.is_global and not is_member
+        context['has_pending_join_request'] = (
+            user.is_authenticated and not is_member
+            and self.object.get_pending_join_requests().filter(user=user).exists())
+        context['registered_event_ids'] = set(EventResult.objects.filter(
+            event__in=upcoming_events, user=user).values_list('event_id', flat=True)) if user.is_authenticated else set()
+        if is_member and viewer_member.is_staff and not self.object.is_global:
+            context['missing_page_info'] = self.object.get_missing_page_info()
+        context['page_summary'] = playgroup_page_summary(self.object)
+        context['page_url'] = self.request.build_absolute_uri(self.request.path)
         enabled_feature_keys = self.object.get_enabled_feature_keys()
         if is_member and not self.object.is_global and Feature.Keys.LADDERS in enabled_feature_keys:
             context['ladders'] = self.object.ladders.annotate(

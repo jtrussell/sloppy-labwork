@@ -1,12 +1,37 @@
 {% extends "pmc/_base.html" %}
 {% load pmc_extras %}
 
+{% partialdef join-button %}
+  {% if has_pending_join_request %}
+    <a href="{% url 'pmc-pg-join' object.slug %}" class="btn">Request pending</a>
+  {% elif user.is_authenticated %}
+    <a href="{% url 'pmc-pg-join' object.slug %}" class="btn btn--solid">Request to join</a>
+  {% else %}
+    <a href="{% url 'pmc-pg-join' object.slug %}" class="btn btn--solid">Sign in to join</a>
+  {% endif %}
+{% endpartialdef %}
+
+{% block head_title %}{{ object.name }} · KeyChain{% endblock %}
+
+{% block meta_description %}{{ page_summary }}{% endblock %}
+
+{% block extra_head %}
+  <link rel="canonical" href="{{ page_url }}">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="KeyChain">
+  <meta property="og:title" content="{{ object.name }}">
+  <meta property="og:description" content="{{ page_summary }}">
+  <meta property="og:url" content="{{ page_url }}">
+  {% if object.logo_src %}
+    <meta property="og:image" content="{{ object.logo_src }}">
+  {% endif %}
+  <meta name="twitter:card" content="summary">
+{% endblock %}
+
 {% block content %}
   <div class="page-header">
     <div class="page-header__media">
-      {% if object.logo_src %}
-        <img src="{{ object.logo_src }}" alt="{{ object.name }} logo" class="logo">
-      {% endif %}
+      <img src="{{ object.get_logo_src }}" alt="{% if object.logo_src %}{{ object.name }} logo{% endif %}" class="logo">
       <div class="grow stack stack--sm">
         <h1>{{ object.name }}</h1>
         <ul class="meta">
@@ -17,11 +42,19 @@
           {% endif %}
           {% if not object.is_global %}
             <li>
-              <a href="{% url 'pmc-pg-members' object.slug %}">{{ object.members.count }} Members</a>
+              {% if user.is_authenticated %}
+                <a href="{% url 'pmc-pg-members' object.slug %}">{{ object.members.count }} Members</a>
+              {% else %}
+                {{ object.members.count }} Members
+              {% endif %}
             </li>
           {% endif %}
           <li>
-            <a href="{% url 'pmc-pg-events' object.slug %}">{{ object.events.count }} Events</a>
+            {% if user.is_authenticated %}
+              <a href="{% url 'pmc-pg-events' object.slug %}">{{ object.events.count }} Events</a>
+            {% else %}
+              {{ object.events.count }} Events
+            {% endif %}
           </li>
         </ul>
         {% with links=object.get_links %}
@@ -43,11 +76,23 @@
         {% endwith %}
       </div>
     </div>
+    {% if can_join %}
+      <div class="wide-only">{% partial join-button %}</div>
+    {% endif %}
   </div>
+  {% if can_join %}
+    <div class="btn-row phone-only">{% partial join-button %}</div>
+  {% endif %}
 
   <div class="card card--staff staff-only">
     <p class="staff-tag">Staff</p>
     <h2 class="card__title">Staff Area</h2>
+    {% if playgroup_member.is_staff and missing_page_info %}
+      <p>
+        Help visitors get to know {{ object.name }}: add
+        {% for page_info in missing_page_info %}{% if not forloop.first %}{% if forloop.last %} and {% else %}, {% endif %}{% endif %}{{ page_info }}{% endfor %}.
+      </p>
+    {% endif %}
     <div class="btn-row btn-row--stretch">
       <a href="{% url 'pmc-pg-manage' object.slug %}" class="btn btn--staff btn--solid">Manage Playgroup</a>
       {% if not object.is_global and 'ladders' in pg_features %}
@@ -58,16 +103,6 @@
       {% endif %}
     </div>
   </div>
-
-  {% if not playgroup_member and not object.is_global %}
-    <div class="card">
-      <h2 class="card__title">Hi There 👋!</h2>
-      <p>It looks like you haven't joined this group yet on KeyChain.</p>
-      <div class="card__actions">
-        <a href="{% url 'pmc-pg-join' object.slug %}" class="btn btn--solid">Request to join</a>
-      </div>
-    </div>
-  {% endif %}
 
   {% if object.is_global %}
     <div class="card">
@@ -82,16 +117,57 @@
     </div>
   {% endif %}
 
-  {% if object.primary_venue %}
-    {% with venue=object.primary_venue %}
-      <div class="card">
-        <h2 class="card__title">Where We Play</h2>
-        <p><strong>{{ venue.name }}</strong><br>{{ venue.address|linebreaksbr }}</p>
-        <div class="embed">
-          <iframe src="{{ venue.get_map_embed_url }}" title="Map of {{ venue.name }}" loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe>
-        </div>
-      </div>
-    {% endwith %}
+  {% if upcoming_events %}
+    <div class="section-heading">
+      <h2>Upcoming Events</h2>
+      {% if user.is_authenticated %}
+        <a href="{% url 'pmc-pg-events' object.slug %}" class="section-heading__action">See all</a>
+      {% endif %}
+    </div>
+    <ul class="card list">
+      {% for event in upcoming_events %}
+        <li>
+          <a class="list__item" href="{% url 'pmc-pg-event-detail' object.slug event.pk %}">
+            <span class="date-tile">
+              <span class="date-tile__month">{{ event.start_date | date:"M" }}</span>
+              <span class="date-tile__day">{{ event.start_date | date:"j" }}</span>
+            </span>
+            <span class="list__body">
+              <span class="list__title">{{ event }}</span>
+              <span class="meta">
+                <span>{{ event.start_date | date:"D" }}</span>
+                <span>{{ event.get_is_casual_display }}</span>
+                {% if event.format %}
+                  <span>{{ event.format }}</span>
+                {% endif %}
+                {% if event.is_digital %}
+                  <span>Online</span>
+                {% endif %}
+                {% with player_count=event.get_player_count %}
+                  {% if player_count %}
+                    <span>{{ player_count }} Player{{ player_count|pluralize }}</span>
+                  {% endif %}
+                {% endwith %}
+              </span>
+              {% if event.pk in registered_event_ids %}
+                <span class="list__hint phone-only">You're registered</span>
+              {% elif event.is_registration_open %}
+                <span class="list__hint phone-only">Open for registration</span>
+              {% endif %}
+            </span>
+            {% if event.pk in registered_event_ids %}
+              <span class="chip chip--success wide-only">Registered</span>
+              {% include 'pmc/_icon.html' with name='chevron-right' class_name='list__chevron phone-only' %}
+            {% elif event.is_registration_open %}
+              <span class="btn btn--sm wide-only">Register</span>
+              {% include 'pmc/_icon.html' with name='chevron-right' class_name='list__chevron phone-only' %}
+            {% else %}
+              {% include 'pmc/_icon.html' with name='chevron-right' class_name='list__chevron' %}
+            {% endif %}
+          </a>
+        </li>
+      {% endfor %}
+    </ul>
   {% endif %}
 
   {% if ladders %}
@@ -112,32 +188,22 @@
     </ul>
   {% endif %}
 
-  {% if upcoming_events %}
-    <h2>Upcoming Events</h2>
-    <ul class="card list">
-      {% for event in upcoming_events %}
-        <li>
-          <a class="list__item" href="{% url 'pmc-pg-event-detail' object.slug event.pk %}">
-            <span class="date-tile">
-              <span class="date-tile__month">{{ event.start_date | date:"M" }}</span>
-              <span class="date-tile__day">{{ event.start_date | date:"j" }}</span>
-            </span>
-            <span class="list__body">
-              <span class="list__title">{{ event }}</span>
-              <span class="meta">
-                <span>{{ event.get_player_count }} Players</span>
-                {% if event.format %}
-                  <span>{{ event.format }}</span>
-                {% endif %}
-              </span>
-              {% if event.is_registration_open %}
-                <span class="list__hint">Open for registration</span>
-              {% endif %}
-            </span>
-            {% include 'pmc/_icon.html' with name='chevron-right' class_name='list__chevron' %}
-          </a>
-        </li>
-      {% endfor %}
-    </ul>
+  {% if object.primary_venue %}
+    {% with venue=object.primary_venue %}
+      <div class="card">
+        <h2 class="card__title">Where We Play</h2>
+        <div class="split">
+          <div class="stack">
+            <p><strong>{{ venue.name }}</strong><br>{{ venue.address|linebreaksbr }}</p>
+            <div class="btn-row">
+              <a href="{{ venue.get_directions_url }}" class="btn" target="_blank" rel="noopener noreferrer">Get Directions</a>
+            </div>
+          </div>
+          <div class="embed">
+            <iframe src="{{ venue.get_map_embed_url }}" title="Map of {{ venue.name }}" loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe>
+          </div>
+        </div>
+      </div>
+    {% endwith %}
   {% endif %}
 {% endblock %}

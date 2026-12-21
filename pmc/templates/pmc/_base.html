@@ -15,7 +15,7 @@
 
   <link rel="icon" type="image/png" href="{% static 'pmc/img/favicon.png' %}">
 
-  <meta name="description" content="Unlock your KeyForge organized play with KeyChain">
+  <meta name="description" content="{% block meta_description %}Unlock your KeyForge organized play with KeyChain{% endblock %}">
   <title>{% block head_title %}KeyChain{% endblock %}</title>
 
   {% block extra_head %}{% endblock %}

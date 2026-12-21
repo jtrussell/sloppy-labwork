@@ -305,6 +305,14 @@ class Playgroup(models.Model):
             if getattr(self, field_name)
         ]
 
+    def get_missing_page_info(self):
+        page_info = (
+            (_('a description'), bool(self.description)),
+            (_('a primary venue'), self.primary_venue_id is not None),
+            (_('links to your website or socials'), bool(self.get_links())),
+        )
+        return [label for label, is_provided in page_info if not is_provided]
+
     def get_pending_join_requests(self):
         return self.join_requests.filter(
             status=PlaygroupJoinRequest.RequestStatuses.SUBMITTED).order_by('-created_on')
@@ -436,6 +444,10 @@ class Venue(models.Model):
         else:
             location = ' '.join(self.address.split())
         return f'https://www.google.com/maps?{urlencode({"q": location, "output": "embed"})}'
+
+    def get_directions_url(self):
+        destination = ' '.join(self.address.split())
+        return f'https://www.google.com/maps/dir/?{urlencode({"api": 1, "destination": destination})}'
 
     def geocode(self, save=True):
         from geopy.geocoders import Nominatim
