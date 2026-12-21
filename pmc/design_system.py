@@ -34,8 +34,9 @@ NAV_ICON_NAMES = (
 )
 UTILITY_ICON_NAMES = (
     'close', 'chevron-left', 'chevron-right', 'check', 'lock', 'pin', 'plus', 'edit', 'trash', 'qr', 'external',
-    'shield', 'drag', 'map', 'target', 'shield-check', 'stairs', 'flame', 'shield-half',
+    'shield', 'drag', 'map', 'target', 'shield-check', 'stairs', 'flame', 'shield-half', 'globe',
 )
+BRAND_ICON_NAMES = ('facebook', 'instagram', 'x', 'bluesky', 'discord')
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,7 @@ def _gallery_context(section_slug=None):
         'themeable_token_rows': _themeable_token_rows(css),
         'nav_icon_names': NAV_ICON_NAMES,
         'utility_icon_names': UTILITY_ICON_NAMES,
+        'brand_icon_names': BRAND_ICON_NAMES,
         'demo_form': GalleryDemoForm(),
         'invalid_demo_form': invalid_gallery_demo_form(),
         'demo_page': Paginator(range(95), 10).page(3),

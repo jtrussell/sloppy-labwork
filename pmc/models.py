@@ -12,6 +12,7 @@ from django.utils import timezone
 from django.utils.timesince import TIME_STRINGS as TIME_UNIT_STRINGS
 from django.utils.html import avoid_wrapping
 from contextlib import contextmanager
+from urllib.parse import urlencode
 from itertools import combinations, count
 from . import ladder_honors
 from . import ladder_notifications
@@ -249,6 +250,29 @@ class Playgroup(models.Model):
         help_text=_(
             'Should new events in this group default to online or in-person?')
     )
+    website_url = models.URLField(
+        default=None, null=True, blank=True, verbose_name=_('Website'))
+    facebook_url = models.URLField(
+        default=None, null=True, blank=True, verbose_name=_('Facebook'))
+    instagram_url = models.URLField(
+        default=None, null=True, blank=True, verbose_name=_('Instagram'))
+    x_url = models.URLField(
+        default=None, null=True, blank=True, verbose_name=_('X'))
+    bluesky_url = models.URLField(
+        default=None, null=True, blank=True, verbose_name=_('Bluesky'))
+    discord_url = models.URLField(
+        default=None, null=True, blank=True, verbose_name=_('Discord'))
+
+    LINK_ICONS_BY_FIELD = {
+        'website_url': 'globe',
+        'facebook_url': 'facebook',
+        'instagram_url': 'instagram',
+        'x_url': 'x',
+        'bluesky_url': 'bluesky',
+        'discord_url': 'discord',
+    }
+    BRAND_LINK_ICONS = frozenset(
+        {'facebook', 'instagram', 'x', 'bluesky', 'discord'})
 
     objects = PlaygroupQuerySet.as_manager()
 
@@ -268,6 +292,18 @@ class Playgroup(models.Model):
 
     def get_logo_src(self):
         return self.logo_src or 'https://res.cloudinary.com/dig7eguxo/image/upload/v1743023566/Playgroup_yis2hs.svg'
+
+    def get_links(self):
+        return [
+            {
+                'label': self._meta.get_field(field_name).verbose_name,
+                'url': getattr(self, field_name),
+                'icon': icon,
+                'is_brand': icon in self.BRAND_LINK_ICONS,
+            }
+            for field_name, icon in self.LINK_ICONS_BY_FIELD.items()
+            if getattr(self, field_name)
+        ]
 
     def get_pending_join_requests(self):
         return self.join_requests.filter(
@@ -393,6 +429,13 @@ class Venue(models.Model):
 
     def has_coordinates(self):
         return self.latitude is not None and self.longitude is not None
+
+    def get_map_embed_url(self):
+        if self.has_coordinates():
+            location = f'{self.latitude},{self.longitude}'
+        else:
+            location = ' '.join(self.address.split())
+        return f'https://www.google.com/maps?{urlencode({"q": location, "output": "embed"})}'
 
     def geocode(self, save=True):
         from geopy.geocoders import Nominatim
