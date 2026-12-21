@@ -108,7 +108,7 @@ class Command(BaseCommand):
 
         league.plan_next_session()
         first_session = league.start_session(
-            today - timedelta(days=60), today - timedelta(days=30))
+            today - timedelta(days=60), today - timedelta(days=30), allow_ties=True)
         self.record_results(league, first_session, leave_some_unplayed=False)
 
         league.plan_next_session()
@@ -132,7 +132,8 @@ class Command(BaseCommand):
             match = box_match.match
             stronger_player = min(
                 match.player_one, match.player_two, key=lambda member: member.user.username)
-            winner = None if match_index % TIE_EVERY_NTH_MATCH == 0 else stronger_player
+            is_tie = session.allow_ties and match_index % TIE_EVERY_NTH_MATCH == 0
+            winner = None if is_tie else stronger_player
             league.record_result(box_match, winner, stronger_player.user)
 
     def players_leaving(self, session):

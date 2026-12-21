@@ -51,10 +51,14 @@ class BoxLeagueTestBase(TestCase):
     def player(self, number):
         return self.players[number - 1]
 
-    def start_next_session(self):
+    def start_next_session(self, allow_ties=False):
         if self.league.get_proposed_session() is None:
             self.league.plan_next_session()
-        return self.league.start_session(date(2026, 10, 1), date(2026, 11, 1))
+        return self.league.start_session(date(2026, 10, 1), date(2026, 11, 1), allow_ties=allow_ties)
+
+    def allow_ties_in(self, session):
+        session.allow_ties = True
+        session.save()
 
     def empty_box_named(self, session, name):
         box = self.summary_named(session, name).box
@@ -557,9 +561,21 @@ class BoxLeagueResultTests(BoxLeagueTestBase):
         self.box_match = self.box_match_between(self.session, self.player(1), self.player(2))
 
     def test_participant_records_a_tie(self):
+        self.allow_ties_in(self.session)
         self.league.record_result(self.box_match, None, self.player(2).user)
         gold = self.summary_named(self.session, 'Gold')
         self.assertEqual([standing.points for standing in gold.standings[:2]], [1, 1])
+
+    def test_tie_cannot_be_recorded_unless_the_session_allows_ties(self):
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'Ties are not allowed in this session.'):
+            self.league.record_result(self.box_match, None, self.player(2).user)
+        self.assertFalse(MatchResult.objects.filter(match=self.box_match.match).exists())
+
+    def test_result_cannot_be_changed_to_a_tie_unless_the_session_allows_ties(self):
+        self.league.record_result(self.box_match, self.player(1), self.player(1).user)
+        with self.assertRaisesMessage(BoxLeagueRuleViolation, 'Ties are not allowed in this session.'):
+            self.league.change_result(self.box_match, None, self.organizer.user)
+        self.assertEqual(MatchResult.objects.get(match=self.box_match.match).winner, self.player(1))
 
     def test_outsider_cannot_record(self):
         with self.assertRaises(PermissionDenied):
@@ -891,7 +907,7 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
             response, self.league_url('pmc-pg-box-league-member-remove', self.player(1).pk))
 
     def test_staff_record_a_forfeit_through_the_result_form(self):
-        session = self.start_next_session()
+        session = self.start_next_session(allow_ties=True)
         box_match = self.box_match_between(session, self.player(1), self.player(2))
         result_url = self.league_url('pmc-pg-box-league-match-result', box_match.pk)
 
@@ -1203,8 +1219,40 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertEqual(response.context['viewer_summary'].name, 'Silver')
         self.assertContains(response, self.league_url('pmc-pg-box-league-session', first_session.number))
 
-    def test_record_result_view_for_participants_only(self):
+    def test_result_form_offers_a_tie_only_when_the_session_allows_ties(self):
         session = self.start_next_session()
+        box_match = self.box_match_between(session, self.player(1), self.player(2))
+        result_url = self.league_url('pmc-pg-box-league-match-result', box_match.pk)
+        self.client.force_login(self.player(2).user)
+
+        def outcome_values():
+            return [value for value, _label in self.client.get(result_url).context['form'].fields['outcome'].choices]
+
+        self.assertNotIn('tie', outcome_values())
+        self.client.post(result_url, {'outcome': 'tie'})
+        box_match.match.refresh_from_db()
+        self.assertFalse(box_match.match.has_result())
+
+        self.allow_ties_in(session)
+        self.assertIn('tie', outcome_values())
+
+    def test_standings_show_ties_only_when_the_session_allows_ties(self):
+        session = self.start_next_session()
+        self.record(session, self.player(1), self.player(2))
+        self.client.force_login(self.player(1).user)
+        box_url = self.box_url(session, 'Gold')
+
+        response = self.client.get(box_url)
+        self.assertContains(response, '<th class="n table__wide">W-L</th>', html=True)
+        self.assertContains(response, '<td class="n table__wide">1-0</td>', html=True)
+
+        self.allow_ties_in(session)
+        response = self.client.get(box_url)
+        self.assertContains(response, '<th class="n table__wide">W-T-L</th>', html=True)
+        self.assertContains(response, '<td class="n table__wide">1-0-0</td>', html=True)
+
+    def test_record_result_view_for_participants_only(self):
+        session = self.start_next_session(allow_ties=True)
         box_match = self.box_match_between(session, self.player(1), self.player(2))
         result_url = self.league_url('pmc-pg-box-league-match-result', box_match.pk)
 
@@ -1327,6 +1375,14 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
 
         self.client.post(start_url, {'starts_on': '2026-10-01', 'ends_on': '2026-11-01'})
         self.assertTrue(self.league.get_active_session().is_active())
+        self.assertFalse(self.league.get_active_session().allow_ties)
+
+    def test_start_session_view_can_allow_ties(self):
+        self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        self.client.post(self.league_url('pmc-pg-box-league-start'), {
+            'starts_on': '2026-10-01', 'ends_on': '2026-11-01', 'allow_ties': 'on'})
+        self.assertTrue(self.league.get_active_session().allow_ties)
 
     def test_assign_view_moves_a_player(self):
         session = self.start_next_session()

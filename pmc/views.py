@@ -1543,7 +1543,8 @@ def start_box_league_session(request, slug, league_id):
             request,
             lambda: league.start_session(
                 form.cleaned_data['starts_on'], form.cleaned_data['ends_on'],
-                form.cleaned_data['trade_secrets_template'], form.cleaned_data['is_lineup_required']),
+                form.cleaned_data['trade_secrets_template'], form.cleaned_data['is_lineup_required'],
+                form.cleaned_data['allow_ties']),
             _('Session %(number)s has started. Good luck, everyone!') % {'number': proposal.number},
             box_league_session_url(proposal),
         )
@@ -1651,6 +1652,7 @@ def record_box_match_result(request, slug, league_id, box_match_id):
     form = BoxMatchOutcomeForm(
         request.POST or None,
         match=match,
+        allow_tie=box_match.box.session.allow_ties,
         allow_forfeit=is_organizer,
         initial=(
             BoxMatchOutcomeForm.initial_for(match.result) if match.has_result()

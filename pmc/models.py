@@ -3489,7 +3489,8 @@ class BoxLeague(models.Model):
         with self._locked():
             self._require_proposal().delete()
 
-    def start_session(self, starts_on, ends_on, trade_secrets_template=None, is_lineup_required=False):
+    def start_session(self, starts_on, ends_on, trade_secrets_template=None, is_lineup_required=False,
+                      allow_ties=False):
         if is_lineup_required and trade_secrets_template is None:
             raise BoxLeagueRuleViolation(
                 _('Choose a Trade Secrets template to require decks.'))
@@ -3512,6 +3513,7 @@ class BoxLeague(models.Model):
             proposal.started_on = timezone.now()
             proposal.trade_secrets_template = trade_secrets_template
             proposal.is_lineup_required = is_lineup_required
+            proposal.allow_ties = allow_ties
             proposal.save()
             for box in proposal.boxes.all():
                 self._create_round_robin(box)
@@ -3528,6 +3530,7 @@ class BoxLeague(models.Model):
             if box_match.match.has_result():
                 raise BoxLeagueRuleViolation(
                     _('This match already has a result.'))
+            self._ensure_tie_is_allowed(box_match, winner)
             self._ensure_winner_in_match(box_match.match, winner)
             MatchResult.objects.create(
                 match=box_match.match, winner=winner, is_forfeit=is_forfeit, recorded_by=recorded_by)
@@ -3538,6 +3541,7 @@ class BoxLeague(models.Model):
         self._ensure_forfeit_has_winner(winner, is_forfeit)
         with self._locked():
             box_match = self._reload_box_match_in_active_session(box_match)
+            self._ensure_tie_is_allowed(box_match, winner)
             self._ensure_winner_in_match(box_match.match, winner)
             MatchResult.objects.update_or_create(
                 match=box_match.match,
@@ -3772,6 +3776,11 @@ class BoxLeague(models.Model):
             raise BoxLeagueRuleViolation(_('A forfeit needs a winner.'))
 
     @staticmethod
+    def _ensure_tie_is_allowed(box_match, winner):
+        if winner is None and not box_match.box.session.allow_ties:
+            raise BoxLeagueRuleViolation(_('Ties are not allowed in this session.'))
+
+    @staticmethod
     def _ensure_winner_in_match(match, winner):
         if winner is not None and not match.involves(winner):
             raise BoxLeagueRuleViolation(
@@ -3848,6 +3857,7 @@ class BoxLeagueSession(models.Model):
         'trade_secrets.SessionTemplate', on_delete=models.RESTRICT, related_name='box_league_sessions',
         default=None, null=True, blank=True)
     is_lineup_required = models.BooleanField(default=False)
+    allow_ties = models.BooleanField(default=False)
 
     class Meta:
         ordering = ['number']

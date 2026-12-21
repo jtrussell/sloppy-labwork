@@ -6,7 +6,7 @@
         <th>Player</th>
         {% if not session.is_proposed %}
           <th class="n">Pts</th>
-          <th class="n table__wide">W-T-L</th>
+          <th class="n table__wide">{% if session.allow_ties %}W-T-L{% else %}W-L{% endif %}</th>
         {% endif %}
       </tr>
     </thead>
@@ -23,14 +23,14 @@
                 {% if standing.is_relegated %}<span class="player__note">Moving down</span>{% endif %}
                 {% if standing.is_dropped %}<span class="player__note">Dropped</span>{% elif standing.is_leaving %}<span class="player__note">Leaving</span>{% endif %}
                 {% if not session.is_proposed %}
-                  <span class="player__note table__narrow">{{ standing.wins }}-{{ standing.ties }}-{{ standing.losses }}</span>
+                  <span class="player__note table__narrow">{{ standing.wins }}-{% if session.allow_ties %}{{ standing.ties }}-{% endif %}{{ standing.losses }}</span>
                 {% endif %}
               </div>
             </div>
           </td>
           {% if not session.is_proposed %}
             <td class="n">{{ standing.points }}</td>
-            <td class="n table__wide">{{ standing.wins }}-{{ standing.ties }}-{{ standing.losses }}</td>
+            <td class="n table__wide">{{ standing.wins }}-{% if session.allow_ties %}{{ standing.ties }}-{% endif %}{{ standing.losses }}</td>
           {% endif %}
         </tr>
       {% empty %}

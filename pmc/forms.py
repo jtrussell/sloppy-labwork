@@ -680,6 +680,9 @@ class BoxSessionStartForm(forms.Form):
     is_lineup_required = forms.BooleanField(
         required=False, label=_('Require players to submit decks'),
         help_text=_('Players submit their decks before their first Trade Secrets match of this session.'))
+    allow_ties = forms.BooleanField(
+        required=False, label=_('Allow ties'),
+        help_text=_('When enabled, a match can be reported as a tie and records show ties. It cannot be changed once the session starts.'))
 
     def __init__(self, *args, user, league, **kwargs):
         super().__init__(*args, **kwargs)
