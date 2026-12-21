@@ -560,6 +560,8 @@
 }
 
 .icon--brand {
+  width: 18px;
+  height: 18px;
   fill: currentColor;
   stroke: none;
 }

@@ -266,6 +266,11 @@ class MyKeychainPageTests(MyKeychainTestBase):
         self.assertContains(response, 'No playgroups yet.')
         self.assertNotContains(response, 'Last time out')
 
+    def test_page_links_to_the_playgroup_finder(self):
+        response = self.get_page()
+        self.assertContains(
+            response, f'<a href="{reverse("pmc-finder")}" class="text-link">Find a Playgroup</a>', html=True)
+
     def test_due_item_shows_your_move(self):
         self.set_feature(Feature.Keys.LADDERS)
         self.create_ladder_challenge(self.opponent, self.viewer)

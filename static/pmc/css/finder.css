@@ -407,6 +407,14 @@ html:has(.finder-page) {
 	color: var(--color-on-primary);
 }
 
+.finder-map.leaflet-container .leaflet-popup-content a.icon-button {
+	color: var(--color-text-muted);
+}
+
+.finder-map.leaflet-container .leaflet-popup-content a.icon-button:hover {
+	color: var(--color-text);
+}
+
 .finder-map.leaflet-container a.leaflet-popup-close-button {
 	width: var(--tap-min);
 	height: var(--tap-min);

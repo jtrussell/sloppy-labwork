@@ -37,6 +37,8 @@
 		</div>
 	</div>
 
+	{% include 'pmc/_playgroup-links.html' with links=playgroup.get_links list_class='finder-links' %}
+
 	<div class="chip-row">
 		{% if playgroup.is_primarily_digital %}
 			<span class="chip chip--primary">Digital</span>

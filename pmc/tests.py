@@ -1740,6 +1740,19 @@ class FinderGroupCardTests(UpcomingEventsFilterTestBase):
         global_playgroup = self.create_playgroup('Global Group', is_global=True)
         self.assertEqual(self.fetch_card(global_playgroup.slug).status_code, 404)
 
+    def test_links_to_the_groups_website_and_socials(self):
+        Playgroup.objects.filter(pk=self.playgroup.pk).update(
+            website_url='https://example.org', discord_url='https://discord.gg/example')
+        response = self.fetch_card()
+        self.assertContains(response, 'href="https://example.org"')
+        self.assertContains(response, 'href="https://discord.gg/example"')
+        self.assertContains(response, 'aria-label="Discord"')
+        self.assertContains(response, '<ul class="cluster finder-links">')
+        self.assertContains(response, 'finder-links', count=1)
+
+    def test_has_no_link_list_without_links(self):
+        self.assertNotContains(self.fetch_card(), 'finder-links')
+
 
 class FinderMapGroupDetailsTests(UpcomingEventsFilterTestBase):
     def setUp(self):

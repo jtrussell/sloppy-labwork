@@ -57,23 +57,7 @@
             {% endif %}
           </li>
         </ul>
-        {% with links=object.get_links %}
-          {% if links %}
-            <ul class="cluster">
-              {% for link in links %}
-                <li>
-                  <a href="{{ link.url }}" class="icon-button" target="_blank" rel="noopener noreferrer nofollow" title="{{ link.label }}">
-                    {% if link.is_brand %}
-                      {% include 'pmc/_icon.html' with name=link.icon label=link.label class_name='icon--brand' %}
-                    {% else %}
-                      {% include 'pmc/_icon.html' with name=link.icon label=link.label %}
-                    {% endif %}
-                  </a>
-                </li>
-              {% endfor %}
-            </ul>
-          {% endif %}
-        {% endwith %}
+        {% include 'pmc/_playgroup-links.html' with links=object.get_links %}
       </div>
     </div>
     {% if can_join %}
