@@ -279,6 +279,18 @@
 </div>
   {% end_kc_example %}
 
+  <h2>Embed</h2>
+  <p class="muted">A frame for an embedded map or other <code>iframe</code>. It fills the width at a fixed ratio: 4:3 on phones, 16:9 from 720px. Give the <code>iframe</code> a <code>title</code> and <code>loading="lazy"</code>.</p>
+  {% kc_example %}
+<div class="card">
+  <h2 class="card__title">Where We Play</h2>
+  <p><strong>The Gilded Gauntlet</strong><br>12 Archon Way, Hub City</p>
+  <div class="embed">
+    <iframe src="about:blank" title="Map of The Gilded Gauntlet" loading="lazy"></iframe>
+  </div>
+</div>
+  {% end_kc_example %}
+
   <h2>Empty state</h2>
   {% kc_example %}
 {% include 'pmc/_empty.html' with title='No events yet' text='Events appear here once staff add them.' %}

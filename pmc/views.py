@@ -33,7 +33,7 @@ from pmc.context_processors import playgroup
 from pmc import my_keychain as my_keychain_page
 from pmc.forms import (
     EventForm, EventResultDeckForm, EventResultUpdateForm, EventUpdateForm, LeaderboardSeasonPeriodForm,
-    PlaygroupForm, PlaygroupJoinRequestForm, PmcProfileForm, PmcProfilePrivacyForm, RankingPointsMapVersionForm,
+    PlaygroupForm, PlaygroupLinksForm, PlaygroupJoinRequestForm, PmcProfileForm, PmcProfilePrivacyForm, RankingPointsMapVersionForm,
     VenueForm
 )
 from pmc.forms import PlaygroupMemberForm
@@ -293,16 +293,24 @@ def playgroup_join_request_manage(request, slug, pk):
 @is_pg_staff
 def manage_playgroup(request, slug):
     playgroup = get_object_or_404(Playgroup, slug=slug)
-    if request.method == 'POST':
-        form = PlaygroupForm(request.POST, instance=playgroup)
-        if form.is_valid():
-            pg = form.save()
-            return HttpResponseRedirect(reverse('pmc-pg-detail', kwargs={'slug': pg.slug}))
-    else:
-        form = PlaygroupForm(instance=playgroup)
+    is_links_submission = request.method == 'POST' and request.POST.get(
+        'submitted_form') == 'links'
+    is_details_submission = request.method == 'POST' and not is_links_submission
+    form = PlaygroupForm(
+        request.POST if is_details_submission else None, instance=playgroup)
+    links_form = PlaygroupLinksForm(
+        request.POST if is_links_submission else None, instance=playgroup, prefix='links')
+    if is_details_submission and form.is_valid():
+        pg = form.save()
+        return HttpResponseRedirect(reverse('pmc-pg-detail', kwargs={'slug': pg.slug}))
+    if is_links_submission and links_form.is_valid():
+        links_form.save()
+        messages.success(request, _('Links updated.'))
+        return HttpResponseRedirect(reverse('pmc-pg-detail', kwargs={'slug': slug}))
 
     context = {
         'form': form,
+        'links_form': links_form,
         'join_requests': PlaygroupJoinRequest.objects.filter(
             playgroup=playgroup,
             status=PlaygroupJoinRequest.RequestStatuses.SUBMITTED

@@ -24,6 +24,23 @@
             <a href="{% url 'pmc-pg-events' object.slug %}">{{ object.events.count }} Events</a>
           </li>
         </ul>
+        {% with links=object.get_links %}
+          {% if links %}
+            <ul class="cluster">
+              {% for link in links %}
+                <li>
+                  <a href="{{ link.url }}" class="icon-button" target="_blank" rel="noopener noreferrer nofollow" title="{{ link.label }}">
+                    {% if link.is_brand %}
+                      {% include 'pmc/_icon.html' with name=link.icon label=link.label class_name='icon--brand' %}
+                    {% else %}
+                      {% include 'pmc/_icon.html' with name=link.icon label=link.label %}
+                    {% endif %}
+                  </a>
+                </li>
+              {% endfor %}
+            </ul>
+          {% endif %}
+        {% endwith %}
       </div>
     </div>
   </div>
@@ -63,6 +80,18 @@
     <div class="card prose">
       {{ object.description | markdown_sanitized }}
     </div>
+  {% endif %}
+
+  {% if object.primary_venue %}
+    {% with venue=object.primary_venue %}
+      <div class="card">
+        <h2 class="card__title">Where We Play</h2>
+        <p><strong>{{ venue.name }}</strong><br>{{ venue.address|linebreaksbr }}</p>
+        <div class="embed">
+          <iframe src="{{ venue.get_map_embed_url }}" title="Map of {{ venue.name }}" loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen></iframe>
+        </div>
+      </div>
+    {% endwith %}
   {% endif %}
 
   {% if ladders %}

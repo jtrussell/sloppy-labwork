@@ -75,6 +75,20 @@
 
   <div class="card card--staff staff-only">
     <p class="staff-tag">Staff</p>
+    <h2 class="card__title">Links</h2>
+    <div class="notice notice--info">These links are shown publicly on your playgroup's home page.</div>
+    <form method="POST" class="stack">
+      {% include 'pmc/_form-fields.html' with form=links_form %}
+      {% csrf_token %}
+
+      <div class="form__actions">
+        <button class="btn btn--staff" type="submit" name="submitted_form" value="links">Save Links</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card card--staff staff-only">
+    <p class="staff-tag">Staff</p>
     <h2 class="card__title">Pending Join Requests</h2>
 
     <div class="table-wrap">
@@ -106,6 +120,7 @@
   </div>
 
   <h2 class="staff-only">Venues</h2>
+  <div class="notice notice--info staff-only">Venue names and addresses are shown publicly on KeyChain.</div>
   {% partial venues-list %}
   <div class="btn-row staff-only">
     <a href="{% url 'pmc-pg-venue-add' playgroup.slug %}" class="btn btn--staff">Add Venue</a>

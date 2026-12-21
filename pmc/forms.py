@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from django import forms
 from django.utils.safestring import mark_safe
 
@@ -221,6 +223,43 @@ class PlaygroupForm(forms.ModelForm):
                 (True, _('Online')),
             ])
         }
+
+
+class PlaygroupLinksForm(forms.ModelForm):
+    ALLOWED_HOSTS_BY_FIELD = {
+        'facebook_url': ('facebook.com', 'fb.com', 'fb.me'),
+        'instagram_url': ('instagram.com',),
+        'x_url': ('x.com', 'twitter.com'),
+        'bluesky_url': ('bsky.app',),
+        'discord_url': ('discord.gg', 'discord.com'),
+    }
+
+    class Meta:
+        model = Playgroup
+        fields = tuple(Playgroup.LINK_ICONS_BY_FIELD)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field in self.fields.values():
+            field.widget.attrs['placeholder'] = 'https://'
+
+    def clean(self):
+        cleaned_data = super().clean()
+        for field_name in self.Meta.fields:
+            url = cleaned_data.get(field_name)
+            if not url:
+                continue
+            link = urlsplit(url)
+            hostname = (link.hostname or '').lower()
+            allowed_hosts = self.ALLOWED_HOSTS_BY_FIELD.get(field_name)
+            if link.scheme != 'https':
+                self.add_error(field_name, _(
+                    'Enter a link that starts with https://'))
+            elif allowed_hosts and not any(
+                    hostname == host or hostname.endswith(f'.{host}') for host in allowed_hosts):
+                self.add_error(field_name, _('Enter a link on %(hosts)s.') % {
+                    'hosts': ', '.join(allowed_hosts)})
+        return cleaned_data
 
 
 class PlaygroupMemberForm(forms.ModelForm):
