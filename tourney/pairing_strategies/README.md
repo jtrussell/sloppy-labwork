@@ -237,7 +237,7 @@ def test_my_custom_strategy_pairing(self):
 
 ### Round Robin Self-Scheduled (`round_robin.py`)
 - **Use Case**: Flexible scheduling where players arrange their own matches
-- **Behavior**: No automatic pairing, players create matches manually
+- **Behavior**: No automatic pairing, players create matches manually. Organizers can open a new round at any time; newly reported matches are entered in the latest round, and players can face the same opponent once per round
 - **Best For**: Long-term leagues, casual play
 
 ## Common Patterns

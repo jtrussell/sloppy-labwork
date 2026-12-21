@@ -4069,6 +4069,82 @@ class FreeForAllReportOpponentsTestCase(TestCase):
 
 
 @override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class FreeForAllRoundsTestCase(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.tournament = Tournament.objects.create(
+            name='FFA', owner=self.owner, is_accepting_registrations=True)
+        self.stage = Stage.objects.create(
+            tournament=self.tournament, name='Main Stage', order=1,
+            pairing_strategy='round_robin')
+        self.stage.set_ranking_criteria([
+            {'key': 'wins', 'enabled': True},
+            {'key': 'seed', 'enabled': True},
+        ])
+        self.reporter_user = User.objects.create_user('reporter', 'reporter@test.com', 'password')
+        opponent_user = User.objects.create_user('opponent', 'opponent@test.com', 'password')
+        self.reporter, self.opponent = [
+            StagePlayer.objects.create(
+                player=Player.objects.create(user=user, tournament=self.tournament),
+                stage=self.stage, seed=seed)
+            for seed, user in enumerate([self.reporter_user, opponent_user], start=1)
+        ]
+        self.first_round = Round.objects.create(stage=self.stage, order=1)
+        self.client.force_login(self.owner)
+
+    def _report_win_over_opponent(self):
+        return report_self_scheduled_match_result(self.tournament, self.reporter_user, {
+            'opponent': str(self.opponent.id), 'winner': 'me'})
+
+    def _create_round(self):
+        return self.client.post(reverse('tourney:tourney-create-round', args=[self.tournament.code]))
+
+    def test_new_round_is_offered_at_any_time(self):
+        strategy = self.stage.get_pairing_strategy()
+
+        self.assertTrue(strategy.can_create_new_round(self.stage))
+        Match.objects.create(round=self.first_round, player_one=self.reporter, player_two=self.opponent)
+        self.assertFalse(self.first_round.is_complete())
+        self.assertTrue(strategy.can_create_new_round(self.stage))
+        self.assertTrue(self.tournament.can_create_round_in_current_stage())
+
+    def test_creating_a_round_adds_an_empty_round_and_keeps_earlier_matches(self):
+        first_round_result = self._report_win_over_opponent().result
+
+        response = self._create_round()
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(list(self.stage.rounds.values_list('order', flat=True)), [1, 2])
+        self.assertEqual(self.stage.get_current_round().matches.count(), 0)
+        self.assertEqual(list(self.first_round.matches.all()), [first_round_result.match])
+
+    def test_empty_rounds_can_be_created_back_to_back(self):
+        self._create_round()
+        self._create_round()
+
+        self.assertEqual(list(self.stage.rounds.values_list('order', flat=True)), [1, 2, 3])
+
+    def test_reported_matches_are_entered_in_the_latest_round(self):
+        self._create_round()
+
+        outcome = self._report_win_over_opponent()
+
+        self.assertEqual(outcome.result.match.round.order, 2)
+        self.assertEqual(self.first_round.matches.count(), 0)
+
+    def test_players_can_face_the_same_opponent_once_per_round(self):
+        self._report_win_over_opponent()
+        with self.assertRaises(ReportError):
+            self._report_win_over_opponent()
+
+        self._create_round()
+        outcome = self._report_win_over_opponent()
+
+        self.assertEqual(outcome.result.match.round.order, 2)
+        self.assertEqual(Match.objects.filter(round__stage=self.stage).count(), 2)
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
 class RoundRobinMissingMatchesTestCase(PodTestMixin, TestCase):
     def setUp(self):
         self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')

@@ -15,7 +15,8 @@ class RoundRobinSelfScheduledPairingStrategy(PairingStrategy):
     In round robin self-scheduled:
     - No automatic pairing is performed
     - Players manually create matches against opponents
-    - All players play against all other players eventually
+    - Organizers can open a new round at any time
+    - Newly reported matches are entered in the latest round
     - No elimination - all players remain active throughout
     """
 
@@ -31,16 +32,7 @@ class RoundRobinSelfScheduledPairingStrategy(PairingStrategy):
         pass
 
     def can_create_new_round(self, stage):
-        """
-        Prevent automatic round creation in self-scheduled tournaments.
-
-        Args:
-            stage: The tournament stage
-
-        Returns:
-            bool: Always False for self-scheduled tournaments
-        """
-        return False
+        return True
 
     def is_self_scheduled(self):
         return True
