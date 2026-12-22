@@ -1,0 +1,21 @@
+.archon-tier-sets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(14rem, 100%), 1fr));
+  gap: var(--space-4) var(--space-5);
+  padding: 0;
+  list-style: none;
+}
+
+.archon-tier-sets__item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin: 0;
+}
+
+.archon-tier-sets__logo {
+  flex: none;
+  width: var(--space-8);
+  height: var(--space-8);
+  object-fit: contain;
+}

@@ -5,6 +5,25 @@ from requests import get, head
 from django.utils.translation import gettext_lazy as _
 
 
+class ArchonTierQuerySet(models.QuerySet):
+    def with_sets(self):
+        return self.filter(sets__isnull=False).distinct().prefetch_related('sets')
+
+
+class ArchonTier(models.Model):
+    name = models.CharField(max_length=100, unique=True)
+    position = models.PositiveSmallIntegerField(
+        default=0, help_text='Tiers are listed from the lowest position to the highest')
+
+    objects = ArchonTierQuerySet.as_manager()
+
+    class Meta:
+        ordering = ['position', 'name']
+
+    def __str__(self):
+        return self.name
+
+
 class Set(models.Model):
     id = models.SmallIntegerField(primary_key=True)
     name = models.CharField(max_length=200, unique=True)
@@ -13,6 +32,8 @@ class Set(models.Model):
     src = models.URLField()
     is_legacy = models.BooleanField(default=False)
     is_tournament_legal = models.BooleanField(default=True)
+    archon_tier = models.ForeignKey(
+        ArchonTier, on_delete=models.SET_NULL, null=True, blank=True, related_name='sets')
 
     class Meta:
         ordering = ['id']
