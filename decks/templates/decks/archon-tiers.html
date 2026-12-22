@@ -1,0 +1,32 @@
+{% extends "page.html" %}
+{% load static %}
+
+{% block head_title %}Archon Tiers - Sloppy Labwork{% endblock %}
+
+{% block extra_head %}
+<link rel="stylesheet" href="{% static 'decks/main.css' %}">
+{% endblock %}
+
+{% block content %}
+<header class="page-header">
+  <h1>Archon Tiers</h1>
+</header>
+
+<p>Placeholder text. Replace this with an introduction to Archon Tiers: what they are, how sets are placed into them and how they decide which sets are legal at an event.</p>
+
+{% for tier in tiers %}
+<section class="card">
+  <h2 class="card__title">{{ tier.name }}</h2>
+  <ul class="archon-tier-sets">
+    {% for set in tier.sets.all %}
+    <li class="archon-tier-sets__item">
+      <img src="{{ set.src }}" alt="" class="archon-tier-sets__logo">
+      <span>{{ set.name }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% empty %}
+{% include "components/empty-state.html" with message="No sets have been assigned to an Archon Tier yet." %}
+{% endfor %}
+{% endblock %}
