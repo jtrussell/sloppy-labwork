@@ -2726,12 +2726,14 @@ def export_to_keychain_form(request, tournament_code, playgroup_slug):
         if form.is_valid():
             with transaction.atomic():
                 is_casual = form.cleaned_data['is_casual'] == 'True'
+                is_digital = form.cleaned_data['is_digital'] == 'True'
 
                 event = Event.objects.create(
                     name=form.cleaned_data['name'],
                     start_date=form.cleaned_data['start_date'],
                     is_casual=is_casual,
-                    is_digital=form.cleaned_data['is_digital'],
+                    is_digital=is_digital,
+                    venue=None if is_digital else playgroup.get_default_event_venue(),
                     format=form.cleaned_data.get('format')
                 )
 

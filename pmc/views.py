@@ -186,8 +186,9 @@ class PlaygroupDetail(generic.DetailView):
             start_date__gte=cutoff,
         ).exclude(
             results__finishing_position__isnull=False,
-        ).order_by('start_date')
+        ).select_related('venue').order_by('start_date')
         context['upcoming_events'] = upcoming_events
+        context['show_event_venues'] = self.object.venues.count() > 1
         user = self.request.user
         viewer_member = self.object.members.filter(user=user).first() if user.is_authenticated else None
         is_member = viewer_member is not None
@@ -2354,12 +2355,14 @@ def global_leaderboard(request, pk=None):
 @transaction.atomic
 def submit_event_results(request, slug):
     form_errors = []
+    playgroup = Playgroup.objects.get(slug=slug)
     if request.method == 'POST':
-        form = EventForm(request.POST, request.FILES, user=request.user)
+        form = EventForm(request.POST, request.FILES,
+                         user=request.user, playgroup=playgroup)
         if form.is_valid():
             event = form.save()
             PlaygroupEvent.objects.create(
-                playgroup=Playgroup.objects.get(slug=slug),
+                playgroup=playgroup,
                 event=event
             )
             event_results = []
@@ -2427,7 +2430,7 @@ def submit_event_results(request, slug):
     else:
         form = EventForm(
             user=request.user,
-            playgroup=Playgroup.objects.get(slug=slug)
+            playgroup=playgroup
         )
     return render(request, 'pmc/pg-submit-event-results.html', {
         'form_errors': form_errors,
@@ -3082,8 +3085,7 @@ def playgroup_finder_data(request):
 
     event_format = parse_event_format_filter(request.GET.get('event_format'))
 
-    playgroups = Playgroup.objects.discoverable().with_mappable_venues().annotate_member_count().annotate_next_upcoming_event(
-        is_digital=False, event_format=event_format
+    playgroups = Playgroup.objects.discoverable().with_mappable_venues().annotate_member_count(
     ).annotate_recent_activity().select_related('type').prefetch_related(
         Prefetch('playgroup_venues', queryset=mappable_venue_links,
                  to_attr='mappable_venue_links')
@@ -3102,8 +3104,11 @@ def playgroup_finder_data(request):
             is_digital=False,
         )
 
+    playgroups = list(playgroups)
+    next_events_by_pin = get_next_in_person_events_by_map_pin(
+        playgroups, event_format)
     results = [
-        serialize_playgroup_for_map(playgroup) for playgroup in playgroups
+        serialize_playgroup_for_map(playgroup, next_events_by_pin) for playgroup in playgroups
     ]
 
     return JsonResponse({
@@ -3112,7 +3117,45 @@ def playgroup_finder_data(request):
     })
 
 
-def serialize_playgroup_for_map(playgroup):
+def get_venue_ids_of_pins_showing_event(event_venue_id, pinned_venue_ids, primary_venue_id):
+    if event_venue_id in pinned_venue_ids:
+        return [event_venue_id]
+    if primary_venue_id in pinned_venue_ids:
+        return [primary_venue_id]
+    return pinned_venue_ids
+
+
+def get_next_in_person_events_by_map_pin(playgroups, event_format):
+    upcoming_events = PlaygroupQuerySet.filter_events_by_format(
+        filter_upcoming_events(Event.objects.filter(is_digital=False)), event_format)
+    hosted_events = PlaygroupEvent.objects.filter(
+        playgroup__in=playgroups, event__in=upcoming_events,
+    ).select_related('event__format').order_by('event__start_date', 'event__pk')
+    playgroups_by_id = {playgroup.id: playgroup for playgroup in playgroups}
+    next_events_by_pin = {}
+    for hosted_event in hosted_events:
+        playgroup = playgroups_by_id[hosted_event.playgroup_id]
+        pinned_venue_ids = [
+            link.venue.id for link in playgroup.mappable_venue_links]
+        venue_ids_of_pins = get_venue_ids_of_pins_showing_event(
+            hosted_event.event.venue_id, pinned_venue_ids, playgroup.primary_venue_id)
+        for venue_id in venue_ids_of_pins:
+            next_events_by_pin.setdefault(
+                (playgroup.id, venue_id), hosted_event.event)
+    return next_events_by_pin
+
+
+def serialize_next_event_for_map(event):
+    if event is None:
+        return None
+    return {
+        'date': event.start_date.isoformat(),
+        'format': event.format.name if event.format else None,
+    }
+
+
+def serialize_playgroup_for_map(playgroup, next_events_by_pin):
+    card_url = reverse('pmc-finder-card', args=[playgroup.slug])
     venues_data = [
         {
             'id': link.venue.id,
@@ -3122,16 +3165,13 @@ def serialize_playgroup_for_map(playgroup):
             'city': link.venue.city or '',
             'state_province': link.venue.state_province or '',
             'is_primary': playgroup.primary_venue_id == link.venue.id,
+            'card_url': f'{card_url}?venue={link.venue.id}',
+            'next_event': serialize_next_event_for_map(
+                next_events_by_pin.get((playgroup.id, link.venue.id))),
         }
         for link in playgroup.mappable_venue_links
     ]
     activity_level = get_activity_level(playgroup.events_last_90_days)
-    next_event = None
-    if playgroup.next_event_date:
-        next_event = {
-            'date': playgroup.next_event_date.isoformat(),
-            'format': playgroup.next_event_format_name,
-        }
     return {
         'id': playgroup.id,
         'name': playgroup.name,
@@ -3140,8 +3180,6 @@ def serialize_playgroup_for_map(playgroup):
         'type': playgroup.type.name if playgroup.type else None,
         'logo_src': playgroup.get_logo_src(),
         'url': reverse('pmc-pg-detail', args=[playgroup.slug]),
-        'card_url': reverse('pmc-finder-card', args=[playgroup.slug]),
-        'next_event': next_event,
         'activity_level': activity_level.slug if activity_level else None,
         'venues': venues_data,
     }
@@ -3149,6 +3187,30 @@ def serialize_playgroup_for_map(playgroup):
 
 FINDER_CARD_UPCOMING_EVENT_LIMIT = 3
 FINDER_CARD_AVATAR_LIMIT = 5
+
+
+def get_pinned_venues(playgroup):
+    return [venue for venue in playgroup.venues.all() if venue.has_coordinates()]
+
+
+def get_map_pin_venue_or_404(playgroup, venue_id):
+    pin_venue = next(
+        (venue for venue in get_pinned_venues(playgroup)
+         if str(venue.id) == venue_id),
+        None,
+    )
+    if pin_venue is None:
+        raise Http404
+    return pin_venue
+
+
+def get_events_shown_at_map_pin(events, playgroup, pin_venue):
+    pinned_venue_ids = [venue.id for venue in get_pinned_venues(playgroup)]
+    return [
+        event for event in events
+        if pin_venue.id in get_venue_ids_of_pins_showing_event(
+            event.venue_id, pinned_venue_ids, playgroup.primary_venue_id)
+    ]
 
 
 def playgroup_finder_card(request, slug):
@@ -3166,7 +3228,12 @@ def playgroup_finder_card(request, slug):
 
     upcoming_events = filter_upcoming_events(
         Event.objects.filter(playgroups=playgroup)
-    ).select_related('format').order_by('start_date', 'pk')[:FINDER_CARD_UPCOMING_EVENT_LIMIT]
+    ).select_related('format', 'venue').order_by('start_date', 'pk')
+    pin_venue_id = request.GET.get('venue')
+    if pin_venue_id:
+        upcoming_events = get_events_shown_at_map_pin(
+            upcoming_events, playgroup, get_map_pin_venue_or_404(playgroup, pin_venue_id))
+    upcoming_events = upcoming_events[:FINDER_CARD_UPCOMING_EVENT_LIMIT]
 
     visible_members = PlaygroupMember.objects.filter(
         playgroup=playgroup,
@@ -3188,6 +3255,8 @@ def playgroup_finder_card(request, slug):
     return render(request, 'pmc/_finder-group-card.html', {
         'playgroup': playgroup,
         'upcoming_events': upcoming_events,
+        'is_map_pin_card': bool(pin_venue_id),
+        'show_event_venues': len(playgroup.venues.all()) > 1,
         'member_avatar_srcs': member_avatar_srcs,
         'visible_member_count': visible_member_count,
         'hidden_member_avatar_count': visible_member_count - len(members_shown),

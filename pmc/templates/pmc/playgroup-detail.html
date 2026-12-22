@@ -127,6 +127,9 @@
                 {% if event.is_digital %}
                   <span>Online</span>
                 {% endif %}
+                {% if show_event_venues and event.venue %}
+                  <span>{{ event.venue.name }}</span>
+                {% endif %}
                 {% with player_count=event.get_player_count %}
                   {% if player_count %}
                     <span>{{ player_count }} Player{{ player_count|pluralize }}</span>

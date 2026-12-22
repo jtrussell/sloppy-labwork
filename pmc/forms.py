@@ -32,7 +32,23 @@ class EmptyableCheckboxSelectMultiple(forms.CheckboxSelectMultiple):
         return super().render(name, value, attrs, renderer)
 
 
-class EventForm(forms.ModelForm):
+class EventVenueFormMixin:
+    def offer_venues(self, venues):
+        if venues.count() < 2:
+            del self.fields['venue']
+            return
+        self.fields['venue'].queryset = venues
+        self.fields['venue'].empty_label = _('Somewhere else')
+
+    def is_offering_venues(self):
+        return 'venue' in self.fields
+
+    def clear_venue_of_online_event(self, event):
+        if event.is_digital:
+            event.venue = None
+
+
+class EventForm(EventVenueFormMixin, forms.ModelForm):
     results_file = forms.FileField(
         required=False, help_text=_('This file is optional. See below for details.'))
     format = forms.ModelChoiceField(
@@ -55,7 +71,7 @@ class EventForm(forms.ModelForm):
 
     class Meta:
         model = Event
-        fields = ('name', 'description', 'start_date', 'is_casual', 'is_digital',
+        fields = ('name', 'description', 'start_date', 'is_casual', 'is_digital', 'venue',
                   'format', 'player_count', 'tags', 'is_accepting_registrations',
                   'is_excluded_from_global_rankings')
         labels = {
@@ -77,6 +93,7 @@ class EventForm(forms.ModelForm):
             ])
         }
         help_texts = {
+            'venue': _('Where the event is played. Online events have no venue.'),
             'is_accepting_registrations': _('Allow members to register for this event in advance.'),
             'is_excluded_from_global_rankings': _('If checked, this event will not contribute RP towards global leaderboards. Only available to Django staff.'),
         }
@@ -91,8 +108,14 @@ class EventForm(forms.ModelForm):
             self.fields['tags'].queryset = EventTag.objects.filter(
                 is_eo_assignable=True)
 
+        self.offer_venues(
+            self.playgroup.venues.all() if self.playgroup else Venue.objects.none())
+
         if self.playgroup:
             self.fields['is_digital'].initial = self.playgroup.event_default_is_digital
+
+        if self.playgroup and self.is_offering_venues():
+            self.fields['venue'].initial = self.playgroup.get_default_event_venue()
 
     def save(self, commit=True):
         event = super(EventForm, self).save(commit=False)
@@ -100,13 +123,17 @@ class EventForm(forms.ModelForm):
         if not (self.user and self.user.is_staff):
             event.is_excluded_from_global_rankings = False
 
+        if self.playgroup and not self.is_offering_venues():
+            event.venue = self.playgroup.get_default_event_venue()
+        self.clear_venue_of_online_event(event)
+
         if commit:
             event.save()
             self.save_m2m()
         return event
 
 
-class EventUpdateForm(forms.ModelForm):
+class EventUpdateForm(EventVenueFormMixin, forms.ModelForm):
     start_date = forms.DateField(
         required=True,
         widget=forms.DateInput(attrs={'type': 'date'}),
@@ -122,7 +149,7 @@ class EventUpdateForm(forms.ModelForm):
 
     class Meta:
         model = Event
-        fields = ('name', 'description', 'start_date', 'is_casual', 'is_digital',
+        fields = ('name', 'description', 'start_date', 'is_casual', 'is_digital', 'venue',
                   'format', 'player_count', 'is_accepting_registrations',
                   'is_excluded_from_global_rankings', 'tags')
         labels = {
@@ -144,6 +171,7 @@ class EventUpdateForm(forms.ModelForm):
             ])
         }
         help_texts = {
+            'venue': _('Where the event is played. Online events have no venue.'),
             'is_accepting_registrations': _('Allow members to register for this event in advance.'),
             'is_excluded_from_global_rankings': _('If checked, this event will not contribute RP towards global leaderboards. Only available to Django staff.'),
         }
@@ -157,8 +185,13 @@ class EventUpdateForm(forms.ModelForm):
             self.fields['tags'].queryset = EventTag.objects.filter(
                 is_eo_assignable=True)
 
+        self.offer_venues(Venue.objects.filter(
+            Q(playgroups__events=self.instance) | Q(pk=self.instance.venue_id)
+        ).distinct())
+
     def save(self, commit=True):
         event = super().save(commit=False)
+        self.clear_venue_of_online_event(event)
 
         if not (self.user and self.user.is_staff):
             if self.instance.pk:

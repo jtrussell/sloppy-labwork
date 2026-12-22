@@ -1369,6 +1369,25 @@ class UpcomingEventsFilterTestBase(TestCase):
         PlaygroupVenue.objects.create(playgroup=playgroup, venue=venue)
         return venue
 
+    def add_second_mappable_venue(self, playgroup):
+        venue = Venue.objects.create(
+            name=f'{playgroup.name} Second Venue',
+            slug=f'{playgroup.slug}-second-venue',
+            address='2 Main St',
+            latitude=43.66,
+            longitude=-70.26,
+            city='Portland',
+            state_province='Maine',
+            country='United States',
+        )
+        PlaygroupVenue.objects.create(playgroup=playgroup, venue=venue)
+        return venue
+
+    def hold_event_at(self, event, venue):
+        event.venue = venue
+        event.save()
+        return event
+
 
 class PlaygroupHostingUpcomingEventsTests(UpcomingEventsFilterTestBase):
     def playgroups_hosting_upcoming_events(self, **filters):
@@ -1702,6 +1721,16 @@ class FinderGroupCardTests(UpcomingEventsFilterTestBase):
     def fetch_card(self, slug=None):
         return self.client.get(reverse('pmc-finder-card', args=[slug or self.playgroup.slug]))
 
+    def fetch_pin_card(self, venue):
+        return self.client.get(reverse('pmc-finder-card', args=[self.playgroup.slug]), {'venue': venue.pk})
+
+    def events_listed_at_pin(self, venue):
+        return list(self.fetch_pin_card(venue).context['upcoming_events'])
+
+    def make_primary(self, venue):
+        self.playgroup.primary_venue = venue
+        self.playgroup.save()
+
     def test_only_shows_avatars_of_visible_opted_in_members(self):
         self.add_member('visible', avatar=self.create_avatar('101'))
         self.add_member('hidden', is_hidden=True, avatar=self.create_avatar('102'))
@@ -1753,6 +1782,75 @@ class FinderGroupCardTests(UpcomingEventsFilterTestBase):
     def test_has_no_link_list_without_links(self):
         self.assertNotContains(self.fetch_card(), 'finder-links')
 
+    def test_upcoming_event_names_its_venue_when_the_group_has_several(self):
+        self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.hold_event_at(self.create_event(self.today + timedelta(days=3)), second_venue)
+        self.assertContains(
+            self.fetch_card(), '<span class="finder-card__event-venue">Finder Group Second Venue</span>', html=True)
+
+    def test_upcoming_event_does_not_repeat_the_groups_only_venue(self):
+        venue = self.add_mappable_venue(self.playgroup)
+        self.hold_event_at(self.create_event(self.today + timedelta(days=3)), venue)
+        self.assertNotContains(self.fetch_card(), 'finder-card__event-venue')
+
+    def test_lists_upcoming_events_with_and_without_a_venue(self):
+        self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        without_venue = self.create_event(self.today + timedelta(days=2))
+        with_venue = self.hold_event_at(self.create_event(self.today + timedelta(days=3)), second_venue)
+        response = self.fetch_card()
+        self.assertEqual(list(response.context['upcoming_events']), [without_venue, with_venue])
+        self.assertContains(response, 'finder-card__event-venue', count=1)
+
+    def test_pin_lists_the_events_held_at_its_venue(self):
+        primary_venue = self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.make_primary(primary_venue)
+        at_primary = self.hold_event_at(self.create_event(self.today + timedelta(days=2)), primary_venue)
+        at_second = self.hold_event_at(self.create_event(self.today + timedelta(days=3)), second_venue)
+        self.assertEqual(self.events_listed_at_pin(primary_venue), [at_primary])
+        self.assertEqual(self.events_listed_at_pin(second_venue), [at_second])
+
+    def test_events_without_a_venue_are_listed_at_the_primary_pin_only(self):
+        primary_venue = self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.make_primary(primary_venue)
+        without_venue = self.create_event(self.today + timedelta(days=2))
+        self.assertEqual(self.events_listed_at_pin(primary_venue), [without_venue])
+        self.assertEqual(self.events_listed_at_pin(second_venue), [])
+
+    def test_events_without_a_venue_are_listed_at_every_pin_of_a_group_without_a_primary(self):
+        first_venue = self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        without_venue = self.create_event(self.today + timedelta(days=2))
+        self.assertEqual(self.events_listed_at_pin(first_venue), [without_venue])
+        self.assertEqual(self.events_listed_at_pin(second_venue), [without_venue])
+
+    def test_event_at_a_venue_off_the_map_is_listed_at_the_primary_pin(self):
+        primary_venue = self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.make_primary(primary_venue)
+        unmapped_venue = Venue.objects.create(name='Back Room', slug='back-room', address='3 Main St')
+        PlaygroupVenue.objects.create(playgroup=self.playgroup, venue=unmapped_venue)
+        off_the_map = self.hold_event_at(self.create_event(self.today + timedelta(days=2)), unmapped_venue)
+        self.assertEqual(self.events_listed_at_pin(primary_venue), [off_the_map])
+        self.assertEqual(self.events_listed_at_pin(second_venue), [])
+
+    def test_pin_without_events_says_nothing_is_scheduled_there(self):
+        primary_venue = self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.make_primary(primary_venue)
+        self.create_event(self.today + timedelta(days=2))
+        self.assertContains(self.fetch_pin_card(second_venue), 'Nothing scheduled here yet.')
+        self.assertNotContains(self.fetch_pin_card(primary_venue), 'Nothing scheduled')
+
+    def test_pin_of_a_venue_the_group_does_not_use_is_not_found(self):
+        other_playgroup = self.create_playgroup('Other Group')
+        foreign_venue = self.add_mappable_venue(other_playgroup)
+        with self.assertLogs('django.request', level='WARNING'):
+            self.assertEqual(self.fetch_pin_card(foreign_venue).status_code, 404)
+
 
 class FinderMapGroupDetailsTests(UpcomingEventsFilterTestBase):
     def setUp(self):
@@ -1765,23 +1863,84 @@ class FinderMapGroupDetailsTests(UpcomingEventsFilterTestBase):
         [playgroup] = response.json()['playgroups']
         return playgroup
 
-    def test_includes_card_url_and_activity_level(self):
+    def fetch_next_event_dates_by_venue_id(self, **params):
+        return {
+            venue['id']: venue['next_event'] and venue['next_event']['date']
+            for venue in self.fetch_only_playgroup(**params)['venues']
+        }
+
+    def fetch_only_pin(self, **params):
+        [pin] = self.fetch_only_playgroup(**params)['venues']
+        return pin
+
+    def make_primary(self, venue):
+        self.playgroup.primary_venue = venue
+        self.playgroup.save()
+
+    def test_includes_activity_level(self):
         self.create_event(self.today - timedelta(days=5))
-        playgroup = self.fetch_only_playgroup()
-        self.assertEqual(playgroup['card_url'], reverse(
-            'pmc-finder-card', args=[self.playgroup.slug]))
-        self.assertEqual(playgroup['activity_level'], 'active')
+        self.assertEqual(self.fetch_only_playgroup()['activity_level'], 'active')
+
+    def test_each_venue_links_to_the_card_for_its_own_pin(self):
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        card_url = reverse('pmc-finder-card', args=[self.playgroup.slug])
+        card_urls_by_venue_id = {
+            venue['id']: venue['card_url'] for venue in self.fetch_only_playgroup()['venues']}
+        self.assertEqual(len(card_urls_by_venue_id), 2)
+        self.assertEqual(card_urls_by_venue_id[second_venue.pk], f'{card_url}?venue={second_venue.pk}')
 
     def test_next_event_is_earliest_in_person_upcoming_event(self):
         self.create_event(self.today + timedelta(days=1), is_digital=True)
         self.create_event(self.today + timedelta(days=4), format_name='Archon')
-        self.assertEqual(self.fetch_only_playgroup()['next_event'], {
+        self.assertEqual(self.fetch_only_pin()['next_event'], {
             'date': (self.today + timedelta(days=4)).isoformat(),
             'format': 'Archon',
         })
 
     def test_next_event_is_empty_without_upcoming_events(self):
-        self.assertIsNone(self.fetch_only_playgroup()['next_event'])
+        self.assertIsNone(self.fetch_only_pin()['next_event'])
+
+    def test_each_pin_has_the_next_event_held_at_its_own_venue(self):
+        primary_venue = self.playgroup.venues.get()
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.make_primary(primary_venue)
+        self.hold_event_at(self.create_event(self.today + timedelta(days=2)), primary_venue)
+        self.hold_event_at(self.create_event(self.today + timedelta(days=6)), second_venue)
+        self.assertEqual(self.fetch_next_event_dates_by_venue_id(), {
+            primary_venue.pk: (self.today + timedelta(days=2)).isoformat(),
+            second_venue.pk: (self.today + timedelta(days=6)).isoformat(),
+        })
+
+    def test_events_without_a_venue_count_for_the_primary_pin_only(self):
+        primary_venue = self.playgroup.venues.get()
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.make_primary(primary_venue)
+        self.create_event(self.today + timedelta(days=2))
+        self.assertEqual(self.fetch_next_event_dates_by_venue_id(upcoming_events='1'), {
+            primary_venue.pk: (self.today + timedelta(days=2)).isoformat(),
+            second_venue.pk: None,
+        })
+
+    def test_events_without_a_venue_count_for_every_pin_of_a_group_without_a_primary(self):
+        first_venue = self.playgroup.venues.get()
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.create_event(self.today + timedelta(days=2))
+        self.assertEqual(self.fetch_next_event_dates_by_venue_id(upcoming_events='1'), {
+            first_venue.pk: (self.today + timedelta(days=2)).isoformat(),
+            second_venue.pk: (self.today + timedelta(days=2)).isoformat(),
+        })
+
+    def test_event_at_a_venue_off_the_map_counts_for_the_primary_pin(self):
+        primary_venue = self.playgroup.venues.get()
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.make_primary(primary_venue)
+        unmapped_venue = Venue.objects.create(name='Back Room', slug='back-room', address='3 Main St')
+        PlaygroupVenue.objects.create(playgroup=self.playgroup, venue=unmapped_venue)
+        self.hold_event_at(self.create_event(self.today + timedelta(days=2)), unmapped_venue)
+        self.assertEqual(self.fetch_next_event_dates_by_venue_id(), {
+            primary_venue.pk: (self.today + timedelta(days=2)).isoformat(),
+            second_venue.pk: None,
+        })
 
     def test_activity_level_is_empty_without_recent_events(self):
         self.create_event(self.today - timedelta(days=120))
@@ -1792,7 +1951,7 @@ class FinderMapGroupDetailsTests(UpcomingEventsFilterTestBase):
         self.create_event(self.today + timedelta(days=5), format_name='Sealed')
         sealed = EventFormat.objects.get(name='Sealed')
         self.assertEqual(
-            self.fetch_only_playgroup(event_format=sealed.id)['next_event']['date'],
+            self.fetch_only_pin(event_format=sealed.id)['next_event']['date'],
             (self.today + timedelta(days=5)).isoformat())
 
 
@@ -1810,6 +1969,16 @@ class FinderTableNextEventTests(UpcomingEventsFilterTestBase):
         self.create_event(self.today + timedelta(days=2), is_digital=True)
         self.create_event(self.today + timedelta(days=6))
         self.assertEqual(self.fetch_next_event_dates(), [
+                         self.today + timedelta(days=2)])
+
+    def test_counts_events_with_and_without_a_venue(self):
+        self.add_mappable_venue(self.playgroup)
+        second_venue = self.add_second_mappable_venue(self.playgroup)
+        self.hold_event_at(self.create_event(self.today + timedelta(days=6)), second_venue)
+        self.assertEqual(self.fetch_next_event_dates(upcoming_events='1'), [
+                         self.today + timedelta(days=6)])
+        self.create_event(self.today + timedelta(days=2))
+        self.assertEqual(self.fetch_next_event_dates(upcoming_events='1'), [
                          self.today + timedelta(days=2)])
 
     def test_in_person_mode_ignores_digital_events(self):

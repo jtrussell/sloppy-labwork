@@ -53,9 +53,12 @@
 		{% if upcoming_events %}
 			<ul class="finder-card__events">
 				{% for event in upcoming_events %}
-					<li class="finder-card__event">
+					<li class="finder-card__event{% if show_event_venues and event.venue %} finder-card__event--with-venue{% endif %}">
 						<time class="finder-card__event-day" datetime="{{ event.start_date|date:'Y-m-d' }}" title="{{ event.start_date|date:'DATE_FORMAT' }}" data-relative-event-day>{{ event.start_date|relative_event_day }}</time>
 						<span class="finder-card__event-name">{{ event.name }}</span>
+						{% if show_event_venues and event.venue %}
+							<span class="finder-card__event-venue">{{ event.venue.name }}</span>
+						{% endif %}
 						{% if event.format or event.is_digital %}
 							<span class="finder-card__event-tags">
 								{% if event.format %}<span class="chip">{{ event.format.name }}</span>{% endif %}
@@ -66,7 +69,7 @@
 				{% endfor %}
 			</ul>
 		{% else %}
-			<p class="muted text-sm">Nothing scheduled yet.</p>
+			<p class="muted text-sm">{% if is_map_pin_card %}Nothing scheduled here yet.{% else %}Nothing scheduled yet.{% endif %}</p>
 		{% endif %}
 	</div>
 

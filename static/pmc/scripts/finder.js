@@ -68,13 +68,13 @@
 		return playgroupId + ':' + venueId
 	}
 
-	function soonEventLabel(playgroup) {
-		if (!playgroup.next_event) return null
-		var days = window.FinderDates.daysUntil(playgroup.next_event.date)
+	function soonEventLabel(venue) {
+		if (!venue.next_event) return null
+		var days = window.FinderDates.daysUntil(venue.next_event.date)
 		if (days < 0 || days >= SOON_WINDOW_DAYS) return null
 		if (days === 0) return 'Today'
 		if (days === 1) return 'Tomorrow'
-		return window.FinderDates.parseLocalDate(playgroup.next_event.date).toLocaleDateString(undefined, { weekday: 'short' })
+		return window.FinderDates.parseLocalDate(venue.next_event.date).toLocaleDateString(undefined, { weekday: 'short' })
 	}
 
 	function buildMarkerIcon(isPrimary, soonLabel) {
@@ -112,8 +112,8 @@
 		var secondaryLabel = groupHasPrimaryVenue && !venue.is_primary ? ' (Secondary)' : ''
 		return '<div class="finder-popup">' +
 			'<div class="eyebrow finder-popup__venue">' + escapeHtml(venue.name) + secondaryLabel + '</div>' +
-			'<div class="finder-popup__card" aria-live="polite" data-card-url="' + escapeHtml(playgroup.card_url) + '">' +
-				(cardHtmlByUrl[playgroup.card_url] || '<div class="muted">Loading ' + escapeHtml(playgroup.name) + '…</div>') +
+			'<div class="finder-popup__card" aria-live="polite" data-card-url="' + escapeHtml(venue.card_url) + '">' +
+				(cardHtmlByUrl[venue.card_url] || '<div class="muted">Loading ' + escapeHtml(playgroup.name) + '…</div>') +
 			'</div>' +
 		'</div>'
 	}
@@ -168,8 +168,8 @@
 		markersByPlaygroupVenue = {}
 		var newMarkers = []
 		allPlaygroups.forEach(function (playgroup) {
-			var soonLabel = soonEventLabel(playgroup)
 			playgroup.venues.forEach(function (venue) {
+				var soonLabel = soonEventLabel(venue)
 				var marker = L.marker([venue.latitude, venue.longitude], {
 					icon: buildMarkerIcon(venue.is_primary, soonLabel),
 					hasSoonEvent: !!soonLabel,

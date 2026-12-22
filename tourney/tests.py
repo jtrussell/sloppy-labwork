@@ -22,7 +22,7 @@ from .models import (
     Pod, TournamentActionLog, MAXIMUM_PODS_PER_STAGE, get_snake_pod_index,
     build_unique_pod_slugs, TournamentAdmin
 )
-from pmc.models import Event, EventResult, Playgroup, PlaygroupEvent, PlaygroupMember
+from pmc.models import Event, EventResult, Playgroup, PlaygroupEvent, PlaygroupMember, PlaygroupVenue, Venue
 from .reporting import (
     ReportError, describe_winner, report_paired_match_result, report_self_scheduled_match_result,
     RESULT_LOCKED_MESSAGE, INVALID_WINNER_MESSAGE, BYE_CANNOT_BE_REPORTED_MESSAGE, NO_ACTIVE_ROUND_MESSAGE,
@@ -7610,3 +7610,34 @@ class TournamentListTestCase(TestCase):
 
         for url_name in ('tourney:tourney-playing-list', 'tourney:tourney-admin-list'):
             self.assertEqual(self.client.get(reverse(url_name)).status_code, 302)
+
+
+class ExportToKeychainVenueTests(TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.tournament = Tournament.objects.create(name='Store Championship', owner=self.owner)
+        self.playgroup = Playgroup.objects.create(name='Export Group', slug='export-group')
+        PlaygroupMember.objects.create(playgroup=self.playgroup, user=self.owner, is_staff=True)
+        self.venue = Venue.objects.create(name='The Gilded Gauntlet', slug='gilded-gauntlet', address='12 Archon Way')
+        PlaygroupVenue.objects.create(playgroup=self.playgroup, venue=self.venue)
+        self.playgroup.primary_venue = self.venue
+        self.playgroup.save()
+        self.client.force_login(self.owner)
+
+    def export_tournament(self, is_digital):
+        response = self.client.post(
+            reverse('tourney:tourney-export-to-keychain-form', args=[self.tournament.code, self.playgroup.slug]),
+            {'name': 'Store Championship', 'start_date': date.today().isoformat(),
+             'is_casual': 'False', 'is_digital': str(is_digital)})
+        self.assertEqual(response.status_code, 302)
+        return Event.objects.get()
+
+    def test_in_person_event_is_held_at_the_groups_primary_venue(self):
+        event = self.export_tournament(is_digital=False)
+        self.assertFalse(event.is_digital)
+        self.assertEqual(event.venue, self.venue)
+
+    def test_online_event_has_no_venue(self):
+        event = self.export_tournament(is_digital=True)
+        self.assertTrue(event.is_digital)
+        self.assertIsNone(event.venue)

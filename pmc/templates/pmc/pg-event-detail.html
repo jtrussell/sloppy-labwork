@@ -101,6 +101,18 @@
     </div>
   {% endif %}
 
+  {% if object.venue %}
+    {% with venue=object.venue %}
+      <div class="card">
+        <h2 class="card__title">Where We're Playing</h2>
+        <p><strong>{{ venue.name }}</strong><br>{{ venue.address|linebreaksbr }}</p>
+        <div class="card__actions">
+          <a href="{{ venue.get_directions_url }}" class="btn" target="_blank" rel="noopener noreferrer">Get Directions</a>
+        </div>
+      </div>
+    {% endwith %}
+  {% endif %}
+
   {% if is_member %}
     <div class="card card--staff staff-only">
       <p class="staff-tag">Staff</p>

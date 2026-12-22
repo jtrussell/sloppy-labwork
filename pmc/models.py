@@ -313,6 +313,12 @@ class Playgroup(models.Model):
         )
         return [label for label, is_provided in page_info if not is_provided]
 
+    def get_default_event_venue(self):
+        if self.primary_venue_id:
+            return self.primary_venue
+        linked_venues = list(self.venues.all()[:2])
+        return linked_venues[0] if len(linked_venues) == 1 else None
+
     def get_pending_join_requests(self):
         return self.join_requests.filter(
             status=PlaygroupJoinRequest.RequestStatuses.SUBMITTED).order_by('-created_on')
@@ -550,6 +556,8 @@ class Event(models.Model):
     is_casual = models.BooleanField(default=False, choices=EVENT_TYPE_CHOICES)
     is_excluded_from_global_rankings = models.BooleanField(default=False)
     is_digital = models.BooleanField(default=False)
+    venue = models.ForeignKey(Venue, on_delete=models.SET_NULL,
+                              related_name='events', default=None, null=True, blank=True)
     is_accepting_registrations = models.BooleanField(default=False)
     tags = models.ManyToManyField(EventTag, related_name='events', blank=True)
 
