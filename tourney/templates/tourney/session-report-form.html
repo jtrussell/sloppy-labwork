@@ -28,3 +28,10 @@
 </form>
 {% endpartialdef %}
 {% endblock %}
+
+{% block extra_body %}
+{{ block.super }}
+<script src="{% static 'ghostform/grouping.js' %}"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/@alpinejs/sort@3.14.1/dist/cdn.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+{% endblock %}

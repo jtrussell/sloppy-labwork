@@ -24,6 +24,16 @@
     <li class="sortable__item"><span class="sortable__handle" aria-hidden="true">&#10303;</span><div class="sortable__content">Player C</div></li>
   </ol>
   {% end_ds_example %}
+  <p>Add <code>.sortable--zone</code> when items are dragged between lists. It frames each list as a drop target and keeps an empty one tall enough to drop into; <code>data-empty-text</code> is shown while the list has no items. Give the lists the same <code>x-sort:group</code>.</p>
+  {% ds_example themed %}
+  <div class="stack stack--sm">
+    <ul class="sortable sortable--zone" data-empty-text="Drop items here">
+      <li class="sortable__item"><span class="sortable__handle" aria-hidden="true">&#10303;</span><div class="sortable__content">Player A</div></li>
+      <li class="sortable__item"><span class="sortable__handle" aria-hidden="true">&#10303;</span><div class="sortable__content">Player B</div></li>
+    </ul>
+    <ul class="sortable sortable--zone" data-empty-text="Drop items here"></ul>
+  </div>
+  {% end_ds_example %}
 </section>
 
 <section>

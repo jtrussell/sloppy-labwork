@@ -1,0 +1,32 @@
+<div class="ghostform-grouping" x-data="groupingField" @input="placeItemInChosenGroup($event.target)">
+  <div class="field__help">Drag each item into a group, or use the ▾ menu on the item.</div>
+  <div class="field__help" data-grouping-progress aria-live="polite">{{ widget.sorted_count }} of {{ widget.item_count }} sorted</div>
+  {% for zone in widget.zones %}
+  <div class="ghostform-grouping__zone{% if zone.is_unsorted %} ghostform-grouping__zone--unsorted{% endif %}"
+       role="group" aria-labelledby="{{ zone.title_id }}" data-grouping-zone>
+    <div class="ghostform-grouping__zone-title" id="{{ zone.title_id }}">
+      <span>{{ zone.title }}</span>
+      <span class="badge badge--small" data-grouping-count>{{ zone.entries|length }}</span>
+    </div>
+    <ul class="sortable sortable--zone" data-grouping-list data-group="{{ zone.group }}"
+        data-empty-text="{% if zone.is_unsorted %}Everything is sorted.{% else %}Drop items here{% endif %}"
+        x-sort="matchSelectsToLists()" x-sort:group="{{ widget.attrs.id }}"
+        x-sort:config="{ ghostClass: 'is-dragging', animation: 150, sort: false, delay: 150, delayOnTouchOnly: true, filter: 'select', preventOnFilter: false }">
+      {% for entry in zone.entries %}
+      <li class="sortable__item" x-sort:item="{{ entry.position }}" data-grouping-item>
+        <span class="ghostform-grouping__grip" aria-hidden="true">&#10303;</span>
+        <span class="sortable__content">{{ entry.label }}</span>
+        <span class="ghostform-grouping__move">
+          <select id="{{ entry.id }}" name="{{ entry.name }}" aria-label="Group for {{ entry.label }}">
+            <option value="">Unsorted</option>
+            {% for group in widget.groups %}
+            <option value="{{ group }}"{% if group == zone.group %} selected{% endif %}>{{ group }}</option>
+            {% endfor %}
+          </select>
+        </span>
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endfor %}
+</div>

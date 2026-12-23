@@ -530,6 +530,14 @@ class TourneyReportCommandTest(TestCase):
         link_button = response['data']['components'][0]['components'][0]
         self.assertTrue(link_button['url'].endswith(reverse('tourney:tourney-report', args=[self.tournament.code])))
 
+    def test_grouping_question_links_to_the_site(self):
+        self.add_result_form(
+            ('Which tier?', GhostformQuestion.AnswerType.GROUPING,
+             {'items': ['Dis', 'Mars'], 'choices': ['Gold', 'Silver']}),
+        )
+        response = self.report()
+        self.assertEqual(response['data']['content'], tourney.TOO_BIG_FOR_DISCORD_MESSAGE)
+
     def test_round_robin_form_too_big_for_a_modal_links_to_the_report_page(self):
         self.use_round_robin_with_matches_across_rounds()
         self.add_result_form(

@@ -96,6 +96,7 @@
               <span>Required</span>
             </label>
             <span class="field__help" x-show="question.answer_type === 'checkbox'">An unchecked box still counts as an answer.</span>
+            <span class="field__help" x-show="isGrouping(question)">Every item must be sorted into a group.</span>
           </div>
         </div>
 
@@ -129,14 +130,25 @@
           <span class="field__help">Leave blank for no limit. Use the same number in both for an exact count.</span>
         </div>
 
-        <div class="field" x-show="isMultipleChoice(question)">
-          <label :for="'question-choices-' + question.key">Options</label>
-          <span class="field__help">One option per line. Options can't contain semicolons.</span>
-          <textarea rows="6" class="ghostform-choices-input" :id="'question-choices-' + question.key"
-                    x-model="question.choicesText" placeholder="One option per line"></textarea>
+        <div class="field" x-show="isGrouping(question)">
+          <label :for="'question-items-' + question.key">Items</label>
+          <span class="field__help">What people sort. One item per line. Items can't contain semicolons.</span>
+          <textarea rows="6" class="ghostform-choices-input" :id="'question-items-' + question.key"
+                    x-model="question.itemsText" placeholder="One item per line"></textarea>
           <div class="cluster cluster--xs">
-            <button type="button" class="button button-small" @click="appendChoices(question, choicePresets.houses)">Add houses</button>
-            <button type="button" class="button button-small" @click="appendChoices(question, choicePresets.sets)">Add sets</button>
+            <button type="button" class="button button-small" @click="appendLines(question, 'itemsText', choicePresets.houses)">Add houses</button>
+            <button type="button" class="button button-small" @click="appendLines(question, 'itemsText', choicePresets.sets)">Add sets</button>
+          </div>
+        </div>
+
+        <div class="field" x-show="hasChoices(question)">
+          <label :for="'question-choices-' + question.key" x-text="choicesCopy(question).label"></label>
+          <span class="field__help" x-text="choicesCopy(question).help"></span>
+          <textarea rows="6" class="ghostform-choices-input" :id="'question-choices-' + question.key"
+                    x-model="question.choicesText" :placeholder="choicesCopy(question).placeholder"></textarea>
+          <div class="cluster cluster--xs">
+            <button type="button" class="button button-small" @click="appendLines(question, 'choicesText', choicePresets.houses)">Add houses</button>
+            <button type="button" class="button button-small" @click="appendLines(question, 'choicesText', choicePresets.sets)">Add sets</button>
           </div>
         </div>
       </div>

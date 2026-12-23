@@ -1,8 +1,6 @@
 import csv
 
-from ghostform.exports import (
-    format_export_timestamp, get_question_cells, get_question_headers, make_spreadsheet_safe
-)
+from ghostform.exports import QuestionColumns, format_export_timestamp, make_spreadsheet_safe
 from ghostform.hooks import find_latest_linked_responses
 from ghostform.models import CSV_SELECTION_DELIMITER
 from trade_secrets.engine import opponent_of
@@ -70,24 +68,18 @@ def get_match_headers(includes_pod):
 
 class ResultFormColumns:
     def __init__(self, result_form, matches):
-        self.questions = list(result_form.get_questions_for_export()) if result_form else []
+        questions = list(result_form.get_questions_for_export()) if result_form else []
         self.responses_by_context_key = find_latest_linked_responses(
             result_form, [get_result_context_key(match.id) for match in matches]
         ) if result_form else {}
+        self.question_columns = QuestionColumns(questions, self.responses_by_context_key.values())
 
     def headers(self):
-        return [header for question in self.questions for header in get_question_headers(question)]
+        return self.question_columns.headers()
 
     def cells_for(self, match):
-        response = self.responses_by_context_key.get(get_result_context_key(match.id))
-        answers_by_question_id = {
-            answer.question_id: answer for answer in response.answers.all()
-        } if response else {}
-        return [
-            cell
-            for question in self.questions
-            for cell in get_question_cells(question, answers_by_question_id.get(question.id))
-        ]
+        return self.question_columns.cells_for(
+            self.responses_by_context_key.get(get_result_context_key(match.id)))
 
 
 class TradeSecretsColumns:

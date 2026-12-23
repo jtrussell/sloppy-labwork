@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 
@@ -10,6 +11,7 @@ from decks.models import Deck
 from lineups.deck_suggestions import find_lineup_deck_named, looks_like_deck_link
 from .models import (
     Form, Question, MAXIMUM_QUESTIONS_PER_FORM, MAXIMUM_CHOICES_PER_QUESTION,
+    MAXIMUM_GROUPS_PER_QUESTION, MAXIMUM_GROUPING_ITEMS_PER_QUESTION, MAXIMUM_GROUPING_ITEMS_PER_FORM,
     QUESTION_LABEL_MAX_LENGTH, QUESTION_DESCRIPTION_MAX_LENGTH, CHOICE_MAX_LENGTH,
     TEXT_ANSWER_MAX_LENGTH, ANSWER_SELECTION_SEPARATOR, CSV_SELECTION_DELIMITER,
     describe_selection_limits
@@ -33,6 +35,9 @@ NUMBER_ANSWER_DECIMAL_PLACES = 6
 FILTERABLE_CHOICE_COUNT = 12
 INVALID_SELECTION_LIMIT = 0
 FORBIDDEN_CHOICE_CHARACTERS = (CSV_SELECTION_DELIMITER, ANSWER_SELECTION_SEPARATOR, '\r')
+UNSORTED_GROUP = ''
+GROUPING_ITEM_KEY_LENGTH = 12
+GROUPING_UNKNOWN_GROUP_ERROR_MESSAGE = 'Some items were placed in a group that no longer exists. Sort them again.'
 
 
 class DeckLinkField(forms.CharField):
@@ -110,6 +115,102 @@ class MultipleAnswerField(forms.MultipleChoiceField):
         return is_above_minimum and is_below_maximum
 
 
+def get_grouping_item_key(item):
+    return hashlib.sha256(item.encode()).hexdigest()[:GROUPING_ITEM_KEY_LENGTH]
+
+
+def describe_unsorted_items(unsorted_count):
+    verb = 'is' if unsorted_count == 1 else 'are'
+    return f'Sort every item into a group. {unsorted_count} {verb} still unsorted.'
+
+
+class GroupingWidget(forms.Widget):
+    template_name = 'ghostform/widgets/grouping.html'
+    use_fieldset = True
+
+    def __init__(self, attrs=None):
+        super().__init__(attrs)
+        self.items = []
+        self.groups = []
+
+    def get_item_input_name(self, name, item):
+        return f'{name}_{get_grouping_item_key(item)}'
+
+    def value_from_datadict(self, data, files, name):
+        submitted_groups = {
+            item: data.get(self.get_item_input_name(name, item)) for item in self.items}
+        return {item: group for item, group in submitted_groups.items() if group}
+
+    def format_value(self, value):
+        return value if isinstance(value, dict) else {}
+
+    def use_required_attribute(self, initial):
+        return False
+
+    def id_for_label(self, id_):
+        return ''
+
+    def get_context(self, name, value, attrs):
+        context = super().get_context(name, value, attrs)
+        widget_context = context['widget']
+        field_id = widget_context['attrs'].get('id') or name
+        zones = self._build_zones(name, field_id, widget_context['value'])
+        unsorted_count = len(zones[0]['entries'])
+        widget_context.update({
+            'groups': self.groups,
+            'zones': zones,
+            'item_count': len(self.items),
+            'sorted_count': len(self.items) - unsorted_count,
+        })
+        return context
+
+    def _build_zones(self, name, field_id, group_by_item):
+        zones = [
+            {
+                'group': group,
+                'title': group or 'Unsorted',
+                'title_id': f'{field_id}_zone_{zone_number}',
+                'is_unsorted': group == UNSORTED_GROUP,
+                'entries': [],
+            }
+            for zone_number, group in enumerate([UNSORTED_GROUP, *self.groups])
+        ]
+        zones_by_group = {zone['group']: zone for zone in zones}
+        for position, item in enumerate(self.items):
+            zone = zones_by_group.get(group_by_item.get(item), zones_by_group[UNSORTED_GROUP])
+            zone['entries'].append({
+                'label': item,
+                'position': position,
+                'name': self.get_item_input_name(name, item),
+                'id': self.get_item_input_name(field_id, item),
+            })
+        return zones
+
+
+class GroupingField(forms.Field):
+    widget = GroupingWidget
+
+    def __init__(self, *, items, groups, **kwargs):
+        super().__init__(**kwargs)
+        self.items = list(items)
+        self.groups = list(groups)
+        self.widget.items = self.items
+        self.widget.groups = self.groups
+
+    def to_python(self, value):
+        return dict(value or {})
+
+    def validate(self, group_by_item):
+        if any(group not in self.groups for group in group_by_item.values()):
+            raise ValidationError(GROUPING_UNKNOWN_GROUP_ERROR_MESSAGE)
+        unsorted_count = len(self.items) - len(group_by_item)
+        if self.required and unsorted_count:
+            raise ValidationError(describe_unsorted_items(unsorted_count), code='required')
+
+    def clean(self, value):
+        return super().clean(value) or None
+
+
 def build_question_field(question, is_required, deck_owner=None):
     common_options = {
         'label': question.label,
@@ -137,6 +238,8 @@ def build_question_field(question, is_required, deck_owner=None):
         return forms.ChoiceField(choices=choices, **common_options)
     if answer_type == Question.AnswerType.CHECKBOX:
         return forms.BooleanField(**{**common_options, 'required': False})
+    if answer_type == Question.AnswerType.GROUPING:
+        return GroupingField(items=question.items, groups=question.choices, **common_options)
     return forms.CharField(max_length=TEXT_ANSWER_MAX_LENGTH, **common_options)
 
 
@@ -237,6 +340,13 @@ class QuestionsPayloadForm(forms.Form):
         if len(submitted_question_ids) != len(set(submitted_question_ids)):
             errors.append('The question list could not be read.')
 
+        grouping_item_count = sum(
+            len(entry['items']) for entry in question_entries
+            if entry and entry['answer_type'] == Question.AnswerType.GROUPING)
+        if grouping_item_count > MAXIMUM_GROUPING_ITEMS_PER_FORM:
+            errors.append(
+                f'A form can have at most {MAXIMUM_GROUPING_ITEMS_PER_FORM} grouping items in total.')
+
         if errors:
             raise ValidationError(errors)
         return question_entries
@@ -252,6 +362,7 @@ class QuestionsPayloadForm(forms.Form):
             'answer_type': raw_entry.get('answer_type'),
             'is_required': bool(raw_entry.get('is_required')),
             'choices': self._parse_choices(raw_entry.get('choices')),
+            'items': self._parse_choices(raw_entry.get('items')),
             'allows_multiple_answers': bool(raw_entry.get('allows_multiple_answers')),
             'minimum_selections': self._parse_selection_limit(raw_entry.get('minimum_selections')),
             'maximum_selections': self._parse_selection_limit(raw_entry.get('maximum_selections')),
@@ -272,6 +383,11 @@ class QuestionsPayloadForm(forms.Form):
             errors.extend(self._get_choice_errors(entry['choices']))
             if entry['allows_multiple_answers']:
                 errors.extend(self._get_selection_limit_errors(entry))
+        if entry['answer_type'] == Question.AnswerType.GROUPING:
+            errors.extend(self._get_choice_errors(
+                entry['items'], noun='item', maximum_count=MAXIMUM_GROUPING_ITEMS_PER_QUESTION))
+            errors.extend(self._get_choice_errors(
+                entry['choices'], noun='group', maximum_count=MAXIMUM_GROUPS_PER_QUESTION))
         return entry, errors
 
     @staticmethod
@@ -311,19 +427,19 @@ class QuestionsPayloadForm(forms.Form):
         return [choice for choice in stripped_choices if choice]
 
     @staticmethod
-    def _get_choice_errors(choices):
+    def _get_choice_errors(choices, noun='option', maximum_count=MAXIMUM_CHOICES_PER_QUESTION):
         errors = []
         if not choices:
-            errors.append('add at least one option.')
-        if len(choices) > MAXIMUM_CHOICES_PER_QUESTION:
+            errors.append(f'add at least one {noun}.')
+        if len(choices) > maximum_count:
             errors.append(
-                f'a question can have at most {MAXIMUM_CHOICES_PER_QUESTION} options.')
+                f'a question can have at most {maximum_count} {noun}s.')
         if any(len(choice) > CHOICE_MAX_LENGTH for choice in choices):
             errors.append(
-                f'options must be {CHOICE_MAX_LENGTH} characters or fewer.')
+                f'{noun}s must be {CHOICE_MAX_LENGTH} characters or fewer.')
         if any(character in choice for choice in choices for character in FORBIDDEN_CHOICE_CHARACTERS):
-            errors.append('options can\'t contain semicolons or line breaks.')
+            errors.append(f'{noun}s can\'t contain semicolons or line breaks.')
         folded_choices = [choice.casefold() for choice in choices]
         if len(folded_choices) != len(set(folded_choices)):
-            errors.append('options must be unique.')
+            errors.append(f'{noun}s must be unique.')
         return errors

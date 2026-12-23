@@ -1,3 +1,4 @@
+import json
 import uuid
 from decimal import Decimal
 
@@ -9,6 +10,9 @@ from django.utils.translation import gettext_lazy as _
 
 MAXIMUM_QUESTIONS_PER_FORM = 50
 MAXIMUM_CHOICES_PER_QUESTION = 200
+MAXIMUM_GROUPS_PER_QUESTION = 20
+MAXIMUM_GROUPING_ITEMS_PER_QUESTION = 100
+MAXIMUM_GROUPING_ITEMS_PER_FORM = 500
 QUESTION_LABEL_MAX_LENGTH = 200
 QUESTION_DESCRIPTION_MAX_LENGTH = 1000
 CHOICE_MAX_LENGTH = 200
@@ -105,9 +109,11 @@ class Form(models.Model):
             question.label = entry['label']
             question.description = entry['description']
             is_multiple_choice = entry['answer_type'] == Question.AnswerType.MULTIPLE_CHOICE
+            is_grouping = entry['answer_type'] == Question.AnswerType.GROUPING
             question.answer_type = entry['answer_type']
             question.is_required = entry['is_required']
-            question.choices = entry['choices'] if is_multiple_choice else []
+            question.choices = entry['choices'] if is_multiple_choice or is_grouping else []
+            question.items = entry['items'] if is_grouping else []
             question.allows_multiple_answers = entry['allows_multiple_answers'] if is_multiple_choice else False
             question.minimum_selections = entry['minimum_selections'] if question.allows_multiple_answers else None
             question.maximum_selections = entry['maximum_selections'] if question.allows_multiple_answers else None
@@ -133,6 +139,7 @@ class Form(models.Model):
                 answer_type=question.answer_type,
                 is_required=question.is_required,
                 choices=list(question.choices),
+                items=list(question.items),
                 allows_multiple_answers=question.allows_multiple_answers,
                 minimum_selections=question.minimum_selections,
                 maximum_selections=question.maximum_selections,
@@ -174,6 +181,7 @@ class Question(models.Model):
         DECK_LINK = 'deck_link', _('Deck link')
         MULTIPLE_CHOICE = 'multiple_choice', _('Multiple choice')
         CHECKBOX = 'checkbox', _('Checkbox')
+        GROUPING = 'grouping', _('Grouping')
 
     form = models.ForeignKey(
         Form, on_delete=models.CASCADE, related_name='questions')
@@ -183,6 +191,7 @@ class Question(models.Model):
         max_length=20, choices=AnswerType.choices, default=AnswerType.TEXT)
     is_required = models.BooleanField(default=False)
     choices = models.JSONField(default=list, blank=True)
+    items = models.JSONField(default=list, blank=True)
     allows_multiple_answers = models.BooleanField(default=False)
     minimum_selections = models.PositiveSmallIntegerField(null=True, blank=True)
     maximum_selections = models.PositiveSmallIntegerField(null=True, blank=True)
@@ -213,6 +222,8 @@ class Question(models.Model):
             return {'value': 'Yes' if cleaned_value else 'No'}
         if cleaned_value in (None, '', []):
             return None
+        if self.answer_type == self.AnswerType.GROUPING:
+            return {'value': json.dumps(cleaned_value, ensure_ascii=False)}
         if self.allows_multiple_answers:
             return {'value': ANSWER_SELECTION_SEPARATOR.join(cleaned_value)}
         if self.answer_type == self.AnswerType.NUMBER:
@@ -224,6 +235,8 @@ class Question(models.Model):
     def get_initial_value(self, answer):
         if self.answer_type == self.AnswerType.CHECKBOX:
             return answer.value == 'Yes'
+        if self.answer_type == self.AnswerType.GROUPING:
+            return parse_grouping_answer(answer.value)
         if self.allows_multiple_answers:
             return answer.value.split(ANSWER_SELECTION_SEPARATOR)
         return answer.value
@@ -236,6 +249,7 @@ class Question(models.Model):
             'answer_type': self.answer_type,
             'is_required': self.is_required,
             'choices': list(self.choices),
+            'items': list(self.items),
             'allows_multiple_answers': self.allows_multiple_answers,
             'minimum_selections': self.minimum_selections,
             'maximum_selections': self.maximum_selections,
@@ -256,6 +270,14 @@ def describe_selection_limits(minimum_selections, maximum_selections):
 
 def pluralize_options(option_count):
     return f'{option_count} option' if option_count == 1 else f'{option_count} options'
+
+
+def parse_grouping_answer(value):
+    try:
+        group_by_item = json.loads(value)
+    except ValueError:
+        return {}
+    return group_by_item if isinstance(group_by_item, dict) else {}
 
 
 def format_decimal_answer(value):

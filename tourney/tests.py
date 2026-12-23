@@ -37,6 +37,7 @@ from .result_forms import RESULT_FORM_INLINE_ERROR_MESSAGE
 from .round_robin_completion import apply_round_repack, create_selected_missing_matches
 from .session_reports import summarize_session_outcome
 from decks.models import Deck
+from ghostform.forms import get_grouping_item_key
 from ghostform.models import (
     Answer as GhostformAnswer, Form as GhostformForm, Question as GhostformQuestion,
     Response as GhostformResponse
@@ -6562,6 +6563,28 @@ class MatchExportTestCase(LineupTournamentTestCase):
 
         self.assertEqual(row['Winner'], 'anvil')
         self.assertEqual(row['Notes'], 'Close game')
+
+    def test_export_has_one_column_per_grouping_item(self):
+        result_form = GhostformForm.objects.create(
+            owner=self.owner, title='Deck Tiers', status=GhostformForm.Status.PUBLISHED)
+        tier_question = GhostformQuestion.objects.create(
+            form=result_form, label='Which tier?', order=1,
+            answer_type=GhostformQuestion.AnswerType.GROUPING,
+            items=['Dis', 'Mars'], choices=['Gold', 'Silver'])
+        self.tournament.result_form = result_form
+        self.tournament.save()
+        self.create_match(self.beacon, self.comet)
+        self.login_as(self.anvil)
+        self.client.post(self._url('tourney-report-result', self.match.id), {
+            'winner': self.anvil.id,
+            f'ghostform-{tier_question.get_field_name()}_{get_grouping_item_key("Mars")}': 'Silver',
+        })
+
+        reported_row, unreported_row = self.export_rows()
+
+        self.assertEqual(reported_row['Which tier? [Dis]'], '')
+        self.assertEqual(reported_row['Which tier? [Mars]'], 'Silver')
+        self.assertEqual(unreported_row['Which tier? [Mars]'], '')
 
     def test_export_includes_each_players_trade_secrets_picks(self):
         session = self.start_session(self.match)

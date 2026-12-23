@@ -14,14 +14,15 @@ from decks.models import Deck
 from lineups.models import Lineup, LineupVersion, LineupVersionDeck
 from .forms import (
     DECK_LINK_ERROR_MESSAGE, DECK_NAME_NOT_FOUND_ERROR_MESSAGE, FILTERABLE_CHOICE_COUNT,
-    QuestionsPayloadForm
+    GROUPING_UNKNOWN_GROUP_ERROR_MESSAGE, QuestionsPayloadForm, get_grouping_item_key
 )
 from .hooks import (
     get_response_form, has_linked_responses, mark_responses_context_removed,
     register_response_access_check, update_response_context
 )
 from .models import (
-    Answer, Form, Question, Response, RESPONSE_ACCESS_CHECKS, MAXIMUM_QUESTIONS_PER_FORM
+    Answer, Form, Question, Response, RESPONSE_ACCESS_CHECKS, MAXIMUM_QUESTIONS_PER_FORM,
+    MAXIMUM_GROUPS_PER_QUESTION, MAXIMUM_GROUPING_ITEMS_PER_QUESTION, MAXIMUM_GROUPING_ITEMS_PER_FORM
 )
 
 
@@ -42,13 +43,14 @@ class GhostformTestMixin:
 
     def _add_question(self, ghostform, label, answer_type=Question.AnswerType.TEXT,
                       is_required=False, choices=None, order=None, allows_multiple_answers=False,
-                      minimum_selections=None, maximum_selections=None):
+                      minimum_selections=None, maximum_selections=None, items=None):
         return Question.objects.create(
             form=ghostform,
             label=label,
             answer_type=answer_type,
             is_required=is_required,
             choices=choices or [],
+            items=items or [],
             allows_multiple_answers=allows_multiple_answers,
             minimum_selections=minimum_selections,
             maximum_selections=maximum_selections,
@@ -57,7 +59,7 @@ class GhostformTestMixin:
 
     def _builder_entry(self, label, answer_type=Question.AnswerType.TEXT, question_id=None,
                        is_required=False, choices=None, description='', allows_multiple_answers=False,
-                       minimum_selections=None, maximum_selections=None):
+                       minimum_selections=None, maximum_selections=None, items=None):
         return {
             'id': question_id,
             'label': label,
@@ -65,6 +67,7 @@ class GhostformTestMixin:
             'answer_type': answer_type,
             'is_required': is_required,
             'choices': choices or [],
+            'items': items or [],
             'allows_multiple_answers': allows_multiple_answers,
             'minimum_selections': minimum_selections,
             'maximum_selections': maximum_selections,
@@ -84,6 +87,12 @@ class GhostformTestMixin:
 
     def _field_data(self, question, value):
         return {f'ghostform-{question.get_field_name()}': value}
+
+    def _grouping_data(self, question, group_by_item):
+        return {
+            f'ghostform-{question.get_field_name()}_{get_grouping_item_key(item)}': group
+            for item, group in group_by_item.items()
+        }
 
 
 class ResponseFormTestCase(GhostformTestMixin, TestCase):
@@ -743,7 +752,7 @@ class QuestionsPayloadFormTestCase(GhostformTestMixin, TestCase):
         self.assertEqual(form.cleaned_data['questions_payload'], [{
             'id': 7, 'label': 'Deck', 'description': 'Why',
             'answer_type': 'multiple_choice', 'is_required': True,
-            'choices': ['Brobnar', 'Dis'], 'allows_multiple_answers': True,
+            'choices': ['Brobnar', 'Dis'], 'items': [], 'allows_multiple_answers': True,
             'minimum_selections': None, 'maximum_selections': 2,
         }])
 
@@ -1538,3 +1547,333 @@ class ResponsesFeedTestCase(GhostformTestMixin, TestCase):
         self.assertContains(response, self._feed_url('csv'))
         self.assertContains(response, self._feed_url('xml'))
         self.assertContains(response, self._feed_url('json'))
+
+
+SET_TIER_ITEMS = ['Call of the Archons', 'Age of Ascension', 'Æmber Skies']
+SET_TIER_GROUPS = ['Gold', 'Silver']
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class GroupingQuestionTestCase(GhostformTestMixin, TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.client.login(username='owner', password='password')
+        self.ghostform = self._create_form(self.owner)
+
+    def _add_tier_question(self, is_required=False):
+        return self._add_question(
+            self.ghostform, 'Which tier?', answer_type=Question.AnswerType.GROUPING,
+            is_required=is_required, choices=SET_TIER_GROUPS, items=SET_TIER_ITEMS)
+
+    def _fill_url(self):
+        return reverse('ghostform:ghostform-fill', args=[self.ghostform.code])
+
+    def test_required_grouping_rejects_unsorted_items(self):
+        question = self._add_tier_question(is_required=True)
+
+        response_form = get_response_form(self.ghostform, self._grouping_data(
+            question, {'Call of the Archons': 'Gold', 'Age of Ascension': 'Silver'}))
+
+        self.assertFalse(response_form.is_valid())
+        self.assertEqual(
+            response_form.errors[question.get_field_name()],
+            ['Sort every item into a group. 1 is still unsorted.'])
+
+    def test_required_grouping_counts_every_unsorted_item(self):
+        question = self._add_tier_question(is_required=True)
+
+        response_form = get_response_form(self.ghostform, {})
+
+        self.assertEqual(
+            response_form.errors[question.get_field_name()],
+            ['Sort every item into a group. 3 are still unsorted.'])
+
+    def test_fully_sorted_grouping_is_stored_as_one_answer(self):
+        question = self._add_tier_question(is_required=True)
+        group_by_item = {
+            'Call of the Archons': 'Gold', 'Age of Ascension': 'Silver', 'Æmber Skies': 'Gold'}
+
+        saved_response = self._submit_response(
+            self.ghostform, self.owner, self._grouping_data(question, group_by_item))
+
+        self.assertEqual(json.loads(saved_response.answers.get().value), group_by_item)
+
+    def test_optional_grouping_stores_only_sorted_items(self):
+        question = self._add_tier_question()
+
+        saved_response = self._submit_response(
+            self.ghostform, self.owner, self._grouping_data(question, {'Æmber Skies': 'Silver'}))
+
+        self.assertEqual(json.loads(saved_response.answers.get().value), {'Æmber Skies': 'Silver'})
+
+    def test_grouping_with_nothing_sorted_is_not_an_answer(self):
+        self._add_tier_question()
+
+        response_form = get_response_form(self.ghostform, {})
+
+        self.assertTrue(response_form.is_valid(), response_form.errors)
+        self.assertFalse(response_form.has_any_answer())
+        self.assertEqual(response_form.get_answer_fields(), [])
+
+    def test_rejects_group_that_is_not_offered(self):
+        question = self._add_tier_question()
+
+        response_form = get_response_form(
+            self.ghostform, self._grouping_data(question, {'Æmber Skies': 'Platinum'}))
+
+        self.assertEqual(
+            response_form.errors[question.get_field_name()], [GROUPING_UNKNOWN_GROUP_ERROR_MESSAGE])
+
+    def test_all_optional_relaxes_required_grouping(self):
+        self._add_tier_question(is_required=True)
+
+        response_form = get_response_form(self.ghostform, {}, all_optional=True)
+
+        self.assertTrue(response_form.is_valid(), response_form.errors)
+
+    def test_prefill_restores_each_items_group(self):
+        question = self._add_tier_question()
+        saved_response = self._submit_response(self.ghostform, self.owner, self._grouping_data(
+            question, {'Call of the Archons': 'Gold', 'Æmber Skies': 'Silver'}))
+
+        response_form = get_response_form(self.ghostform)
+        response_form.prefill_from(saved_response)
+
+        self.assertEqual(
+            response_form[question.get_field_name()].value(),
+            {'Call of the Archons': 'Gold', 'Æmber Skies': 'Silver'})
+
+    def test_resaving_replaces_the_stored_grouping(self):
+        question = self._add_tier_question()
+        saved_response = self._submit_response(
+            self.ghostform, self.owner, self._grouping_data(question, {'Æmber Skies': 'Silver'}))
+
+        response_form = get_response_form(
+            self.ghostform, self._grouping_data(question, {'Æmber Skies': 'Gold'}))
+        self.assertTrue(response_form.is_valid(), response_form.errors)
+        response_form.save_answers_to(saved_response)
+
+        self.assertEqual(json.loads(saved_response.answers.get().value), {'Æmber Skies': 'Gold'})
+
+    def test_fill_page_lists_every_item_under_unsorted(self):
+        question = self._add_tier_question(is_required=True)
+
+        response = self.client.get(self._fill_url())
+
+        self.assertContains(response, 'x-data="groupingField"')
+        self.assertContains(response, '0 of 3 sorted')
+        self.assertContains(response, 'data-group="Gold"')
+        for item in SET_TIER_ITEMS:
+            self.assertContains(response, f'aria-label="Group for {item}"')
+            self.assertContains(response, f'name="{next(iter(self._grouping_data(question, {item: ""})))}"')
+
+    def test_fill_records_grouping_response(self):
+        question = self._add_tier_question(is_required=True)
+        group_by_item = {item: 'Gold' for item in SET_TIER_ITEMS}
+
+        response = self.client.post(self._fill_url(), self._grouping_data(question, group_by_item))
+
+        self.assertRedirects(
+            response, reverse('ghostform:ghostform-fill-thanks', args=[self.ghostform.code]))
+        self.assertEqual(json.loads(Answer.objects.get().value), group_by_item)
+
+    def test_fill_with_unsorted_items_keeps_the_sorted_ones(self):
+        question = self._add_tier_question(is_required=True)
+
+        response = self.client.post(
+            self._fill_url(), self._grouping_data(question, {'Age of Ascension': 'Silver'}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.ghostform.responses.exists())
+        self.assertContains(response, 'Sort every item into a group. 2 are still unsorted.')
+        self.assertContains(response, '1 of 3 sorted')
+        self.assertContains(response, '<option value="Silver" selected>Silver</option>', count=1, html=True)
+
+    def test_sync_questions_stores_items_and_groups(self):
+        self.ghostform.sync_questions([self._builder_entry(
+            'Which tier?', Question.AnswerType.GROUPING, choices=SET_TIER_GROUPS, items=SET_TIER_ITEMS)])
+
+        question = self.ghostform.get_active_questions().get()
+        self.assertEqual(question.items, SET_TIER_ITEMS)
+        self.assertEqual(question.choices, SET_TIER_GROUPS)
+        self.assertEqual(question.to_builder_entry()['items'], SET_TIER_ITEMS)
+
+    def test_sync_questions_drops_items_for_other_answer_types(self):
+        question = self._add_tier_question()
+
+        self.ghostform.sync_questions([self._builder_entry(
+            'Which tier?', Question.AnswerType.MULTIPLE_CHOICE, question_id=question.id,
+            choices=SET_TIER_GROUPS, items=SET_TIER_ITEMS)])
+
+        question.refresh_from_db()
+        self.assertEqual(question.items, [])
+        self.assertEqual(question.choices, SET_TIER_GROUPS)
+
+    def test_duplicate_copies_items_and_groups(self):
+        self._add_tier_question()
+
+        duplicated_form = self.ghostform.duplicate(owner=self.owner, title='Copy')
+
+        duplicated_question = duplicated_form.questions.get()
+        self.assertEqual(duplicated_question.items, SET_TIER_ITEMS)
+        self.assertEqual(duplicated_question.choices, SET_TIER_GROUPS)
+
+    def test_detail_and_picker_preview_summarize_items_and_groups(self):
+        self._add_tier_question()
+
+        for url_name in ['ghostform-detail', 'ghostform-picker-preview']:
+            response = self.client.get(reverse(f'ghostform:{url_name}', args=[self.ghostform.code]))
+
+            self.assertContains(response, 'Grouping (3 items into 2 groups)', msg_prefix=url_name)
+
+    def test_builder_offers_grouping_answer_type(self):
+        response = self.client.get(reverse('ghostform:ghostform-create'))
+
+        self.assertIn(
+            {'value': 'grouping', 'label': 'Grouping'},
+            response.context['builder_config']['answer_types'])
+
+
+class GroupingPayloadTestCase(GhostformTestMixin, TestCase):
+    def _clean(self, entries):
+        form = QuestionsPayloadForm({'questions_payload': json.dumps(entries)})
+        form.is_valid()
+        return form
+
+    def _grouping_entry(self, items=('Dis', 'Mars'), groups=('Gold', 'Silver')):
+        return self._builder_entry(
+            'Which tier?', Question.AnswerType.GROUPING, choices=list(groups), items=list(items))
+
+    def test_valid_grouping_entry_is_normalized(self):
+        form = self._clean([self._grouping_entry(items=[' Dis ', '', 'Mars'], groups=[' Gold '])])
+
+        self.assertTrue(form.is_valid(), form.errors)
+        entry = form.cleaned_data['questions_payload'][0]
+        self.assertEqual(entry['items'], ['Dis', 'Mars'])
+        self.assertEqual(entry['choices'], ['Gold'])
+
+    def test_rejects_grouping_without_items_or_groups(self):
+        form = self._clean([self._grouping_entry(items=[], groups=[])])
+
+        errors = form.errors['questions_payload']
+        self.assertIn('Question 1: add at least one item.', errors)
+        self.assertIn('Question 1: add at least one group.', errors)
+
+    def test_rejects_duplicate_items_and_groups(self):
+        form = self._clean([self._grouping_entry(items=['Dis', 'dis'], groups=['Gold', 'GOLD'])])
+
+        errors = form.errors['questions_payload']
+        self.assertIn('Question 1: items must be unique.', errors)
+        self.assertIn('Question 1: groups must be unique.', errors)
+
+    def test_rejects_items_with_semicolons(self):
+        form = self._clean([self._grouping_entry(items=['Dis; Mars'])])
+
+        self.assertIn(
+            "Question 1: items can't contain semicolons or line breaks.", form.errors['questions_payload'])
+
+    def test_rejects_too_many_items_or_groups(self):
+        form = self._clean([self._grouping_entry(
+            items=[f'Item {number}' for number in range(MAXIMUM_GROUPING_ITEMS_PER_QUESTION + 1)],
+            groups=[f'Group {number}' for number in range(MAXIMUM_GROUPS_PER_QUESTION + 1)])])
+
+        errors = form.errors['questions_payload']
+        self.assertIn(
+            f'Question 1: a question can have at most {MAXIMUM_GROUPING_ITEMS_PER_QUESTION} items.', errors)
+        self.assertIn(
+            f'Question 1: a question can have at most {MAXIMUM_GROUPS_PER_QUESTION} groups.', errors)
+
+    def test_rejects_too_many_grouping_items_across_the_form(self):
+        full_question_items = [
+            f'Item {number}' for number in range(MAXIMUM_GROUPING_ITEMS_PER_QUESTION)]
+        question_count = MAXIMUM_GROUPING_ITEMS_PER_FORM // MAXIMUM_GROUPING_ITEMS_PER_QUESTION
+
+        allowed_form = self._clean(
+            [self._grouping_entry(items=full_question_items)] * question_count)
+        rejected_form = self._clean(
+            [self._grouping_entry(items=full_question_items)] * question_count
+            + [self._grouping_entry(items=['One more'])])
+
+        self.assertTrue(allowed_form.is_valid(), allowed_form.errors)
+        self.assertIn(
+            f'A form can have at most {MAXIMUM_GROUPING_ITEMS_PER_FORM} grouping items in total.',
+            rejected_form.errors['questions_payload'])
+
+
+class GroupingExportTestCase(GhostformTestMixin, TestCase):
+    def setUp(self):
+        self.owner = User.objects.create_user('owner', 'owner@test.com', 'password')
+        self.client.login(username='owner', password='password')
+        self.ghostform = self._create_form(self.owner)
+        self.tier_question = self._add_question(
+            self.ghostform, 'Which tier?', answer_type=Question.AnswerType.GROUPING,
+            choices=SET_TIER_GROUPS, items=SET_TIER_ITEMS)
+        self.notes_question = self._add_question(self.ghostform, 'Notes')
+
+    def _submit_tiers(self, group_by_item):
+        return self._submit_response(
+            self.ghostform, self.owner, self._grouping_data(self.tier_question, group_by_item))
+
+    def _download_rows(self):
+        response = self.client.get(
+            reverse('ghostform:ghostform-responses-csv', args=[self.ghostform.code]))
+        return list(csv.reader(io.StringIO(response.content.decode())))
+
+    def test_csv_has_one_column_per_item(self):
+        self._submit_tiers({'Call of the Archons': 'Gold', 'Æmber Skies': 'Silver'})
+        self._submit_response(self.ghostform, self.owner, self._field_data(self.notes_question, 'Hi'))
+
+        rows = self._download_rows()
+
+        self.assertEqual(rows[0][2:], [
+            'Which tier? [Call of the Archons]', 'Which tier? [Age of Ascension]',
+            'Which tier? [Æmber Skies]', 'Notes'])
+        self.assertEqual(rows[1][2:], ['Gold', '', 'Silver', ''])
+        self.assertEqual(rows[2][2:], ['', '', '', 'Hi'])
+
+    def test_csv_keeps_answers_for_removed_items(self):
+        self._submit_tiers({'Call of the Archons': 'Gold', 'Æmber Skies': 'Silver'})
+        self.tier_question.items = ['Call of the Archons', 'Worlds Collide']
+        self.tier_question.save()
+        self._submit_tiers({'Worlds Collide': 'Silver'})
+
+        rows = self._download_rows()
+
+        self.assertEqual(rows[0][2:5], [
+            'Which tier? [Call of the Archons]', 'Which tier? [Worlds Collide]',
+            'Which tier? [Æmber Skies] (removed)'])
+        self.assertEqual(rows[1][2:5], ['Gold', '', 'Silver'])
+        self.assertEqual(rows[2][2:5], ['', 'Silver', ''])
+
+    def test_csv_marks_archived_grouping_columns(self):
+        self._submit_tiers({'Call of the Archons': 'Gold'})
+        self.tier_question.archive()
+
+        rows = self._download_rows()
+
+        self.assertEqual(rows[0][2:], [
+            'Notes', 'Which tier? (archived) [Call of the Archons]',
+            'Which tier? (archived) [Age of Ascension]', 'Which tier? (archived) [Æmber Skies]'])
+
+    def test_feeds_list_one_answer_per_item(self):
+        self._submit_tiers({'Call of the Archons': 'Gold', 'Æmber Skies': 'Silver'})
+        self.ghostform.rotate_feed_token()
+
+        json_feed = self.client.get(reverse(
+            'ghostform:ghostform-responses-feed-json', args=[self.ghostform.feed_token])).json()
+        xml_feed = ElementTree.fromstring(self.client.get(reverse(
+            'ghostform:ghostform-responses-feed-xml', args=[self.ghostform.feed_token])).content)
+
+        self.assertEqual(json_feed['responses'][0]['answers'], [
+            {'question': 'Which tier? [Call of the Archons]', 'is_archived': False,
+             'value': 'Gold', 'deck_id': ''},
+            {'question': 'Which tier? [Age of Ascension]', 'is_archived': False,
+             'value': '', 'deck_id': ''},
+            {'question': 'Which tier? [Æmber Skies]', 'is_archived': False,
+             'value': 'Silver', 'deck_id': ''},
+            {'question': 'Notes', 'is_archived': False, 'value': '', 'deck_id': ''},
+        ])
+        xml_answers = xml_feed.findall('responses/response/answers/answer')
+        self.assertEqual(
+            [(answer.findtext('question'), answer.findtext('value') or '') for answer in xml_answers],
+            [(answer['question'], answer['value']) for answer in json_feed['responses'][0]['answers']])

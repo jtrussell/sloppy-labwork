@@ -1,4 +1,17 @@
 document.addEventListener('alpine:init', () => {
+  const CHOICES_COPY = {
+    multiple_choice: {
+      label: 'Options',
+      help: "One option per line. Options can't contain semicolons.",
+      placeholder: 'One option per line',
+    },
+    grouping: {
+      label: 'Groups',
+      help: 'The buckets items are sorted into, shown in this order. One group per line.',
+      placeholder: 'One group per line',
+    },
+  }
+
   Alpine.data('questionBuilder', (configElementId) => {
     const config = JSON.parse(
       document.getElementById(configElementId).textContent,
@@ -26,6 +39,7 @@ document.addEventListener('alpine:init', () => {
           answer_type: entry.answer_type || 'text',
           is_required: Boolean(entry.is_required),
           choicesText: (entry.choices || []).join('\n'),
+          itemsText: (entry.items || []).join('\n'),
           allows_multiple_answers: Boolean(entry.allows_multiple_answers),
           minimum_selections: entry.minimum_selections ?? '',
           maximum_selections: entry.maximum_selections ?? '',
@@ -40,7 +54,8 @@ document.addEventListener('alpine:init', () => {
             description: question.description,
             answer_type: question.answer_type,
             is_required: question.is_required,
-            choices: this.parseChoices(question.choicesText),
+            choices: this.parseLines(question.choicesText),
+            items: this.parseLines(question.itemsText),
             allows_multiple_answers: question.allows_multiple_answers,
             minimum_selections: question.minimum_selections,
             maximum_selections: question.maximum_selections,
@@ -48,10 +63,10 @@ document.addEventListener('alpine:init', () => {
         )
       },
 
-      parseChoices(choicesText) {
-        return choicesText
+      parseLines(text) {
+        return text
           .split('\n')
-          .map((choice) => choice.trim())
+          .map((line) => line.trim())
           .filter(Boolean)
       },
 
@@ -120,15 +135,27 @@ document.addEventListener('alpine:init', () => {
         return question.answer_type === 'multiple_choice'
       },
 
-      appendChoices(question, presetChoices) {
-        const existingChoices = this.parseChoices(question.choicesText)
-        const foldedChoices = new Set(
-          existingChoices.map((choice) => choice.toLowerCase()),
+      isGrouping(question) {
+        return question.answer_type === 'grouping'
+      },
+
+      hasChoices(question) {
+        return this.isMultipleChoice(question) || this.isGrouping(question)
+      },
+
+      choicesCopy(question) {
+        return CHOICES_COPY[question.answer_type] || CHOICES_COPY.multiple_choice
+      },
+
+      appendLines(question, textField, presetLines) {
+        const existingLines = this.parseLines(question[textField])
+        const foldedLines = new Set(
+          existingLines.map((line) => line.toLowerCase()),
         )
-        const addedChoices = presetChoices.filter(
-          (choice) => !foldedChoices.has(choice.toLowerCase()),
+        const addedLines = presetLines.filter(
+          (line) => !foldedLines.has(line.toLowerCase()),
         )
-        question.choicesText = [...existingChoices, ...addedChoices].join('\n')
+        question[textField] = [...existingLines, ...addedLines].join('\n')
       },
     }
   })

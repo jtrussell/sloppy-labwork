@@ -157,6 +157,8 @@ def wrap_in_label(text, component, description=''):
 
 def build_question_input(question, custom_id, is_required):
     answer_type = question.answer_type
+    if answer_type == Question.AnswerType.GROUPING:
+        return None
     if answer_type == Question.AnswerType.CHECKBOX:
         return checkbox(custom_id)
     if answer_type == Question.AnswerType.MULTIPLE_CHOICE:

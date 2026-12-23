@@ -1798,6 +1798,24 @@ svg.icon.icon--lg {
   min-width: 0;
 }
 
+.sortable--zone {
+  align-content: start;
+  min-height: calc(var(--tap-target) + 2 * var(--space-2));
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+}
+
+.sortable--zone:not(:has(> li))::after {
+  content: attr(data-empty-text);
+  grid-column: 1 / -1;
+  align-self: center;
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-subtle);
+  font-size: var(--text-sm);
+}
+
 
 /* =============================================================
  * Action bar

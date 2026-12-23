@@ -118,7 +118,7 @@
       {% for question in questions %}
       <li>
         <strong>{{ question.label }}</strong>{% if question.is_required %}<span class="field__required" aria-hidden="true">*</span><span class="sr-only"> (required)</span>{% endif %}
-        <span class="text-muted">· {{ question.get_answer_type_display }}{% if question.answer_type == 'multiple_choice' %} ({{ question.choices|length }} option{{ question.choices|length|pluralize }}{% if question.allows_multiple_answers %}, one or more answers{% endif %}){% endif %}</span>
+        <span class="text-muted">· {{ question.get_answer_type_display }}{% if question.answer_type == 'multiple_choice' %} ({{ question.choices|length }} option{{ question.choices|length|pluralize }}{% if question.allows_multiple_answers %}, one or more answers{% endif %}){% elif question.answer_type == 'grouping' %} ({{ question.items|length }} item{{ question.items|length|pluralize }} into {{ question.choices|length }} group{{ question.choices|length|pluralize }}){% endif %}</span>
         {% if question.description %}<div class="field__help">{{ question.description }}</div>{% endif %}
       </li>
       {% endfor %}
