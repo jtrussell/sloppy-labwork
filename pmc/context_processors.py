@@ -103,6 +103,13 @@ def nav_links(request):
         # })
 
         nav_links.append({
+            'name': _('Play'),
+            'icon': 'flag',
+            'url': reverse('pmc-my-play'),
+            'is_active': False,
+        })
+
+        nav_links.append({
             'name': _('Leaderboards'),
             'icon': 'leaderboard',
             'url': reverse('pmc-leaderboard'),

@@ -15,6 +15,7 @@ urlpatterns = [
          name='pmc-manage-background'),
     path('@me/manage/mv-connect/', views.set_master_vault_data,
          name='pmc-manage-mv-connect'),
+    path('@me/play/', views.my_play, name='pmc-my-play'),
     path('@me/results/', views.my_results, name='pmc-my-results'),
 
     path('users/<username>/', views.user_profile, name='pmc-user-profile'),

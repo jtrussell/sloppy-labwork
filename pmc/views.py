@@ -33,6 +33,7 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 from django_htmx.http import reswap, retarget
 from pmc.context_processors import playgroup
 from pmc import my_keychain as my_keychain_page
+from pmc import my_play as my_play_page
 from pmc.forms import (
     EventForm, EventResultDeckForm, EventResultUpdateForm, EventUpdateForm, LeaderboardSeasonPeriodForm,
     PlaygroupForm, PlaygroupLinksForm, PlaygroupJoinRequestForm, PmcProfileForm, PmcProfilePrivacyForm, RankingPointsMapVersionForm,
@@ -1905,6 +1906,13 @@ def my_results(request):
             EventResult.objects.filter(
                 user=request.user).order_by('-event__start_date')
         )
+    })
+
+
+@login_required
+def my_play(request):
+    return render(request, 'pmc/g-my-play.html', {
+        'playgroup_play_sections': my_play_page.build_playgroup_play_sections(request.user),
     })
 
 

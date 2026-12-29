@@ -1,0 +1,33 @@
+{% extends "pmc/_base.html" %}
+
+{% block content %}
+  <h1>Play</h1>
+
+  {% for section in playgroup_play_sections %}
+    <div class="section-heading">
+      <h2>{{ section.playgroup.name }}</h2>
+      <a href="{% url 'pmc-pg-play' section.playgroup.slug %}" class="section-heading__action">All play</a>
+    </div>
+    <ul class="card list">
+      {% for row in section.rows %}
+        <li>
+          <a href="{{ row.url }}" class="list__item">
+            <span class="list__body">
+              <span class="list__title">{{ row.name }}</span>
+              <span class="meta">
+                {% for fact in row.facts %}<span>{{ fact }}</span>{% endfor %}
+              </span>
+            </span>
+            {% include 'pmc/_icon.html' with name='chevron-right' class_name='list__chevron' %}
+          </a>
+        </li>
+      {% endfor %}
+    </ul>
+  {% empty %}
+    {% include 'pmc/_empty.html' with title='Nothing joined yet.' text='Ladders and box leagues you join appear here.' %}
+    <div class="cluster cluster--center">
+      <a href="{% url 'pmc-my-keychain' %}#playgroups-heading" class="text-link">My Playgroups</a>
+      <a href="{% url 'pmc-finder' %}" class="text-link">Find a Playgroup</a>
+    </div>
+  {% endfor %}
+{% endblock %}
