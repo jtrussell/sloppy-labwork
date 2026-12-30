@@ -44,10 +44,11 @@
 
   main,
   main.container {
+    box-sizing: border-box;
+    width: min(100%, 80% + 10rem);
+    max-width: calc(var(--container-max) + 10rem);
+    padding-inline: min(5rem, 10%);
     background-color: var(--color-bg);
-    box-sizing: content-box;
-    border-left: 5rem solid var(--color-bg);
-    border-right: 5rem solid var(--color-bg);
   }
 }
 
