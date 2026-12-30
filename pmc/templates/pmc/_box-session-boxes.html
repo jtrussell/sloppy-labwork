@@ -1,0 +1,47 @@
+{% if session %}
+  {% if previous_session or next_session %}
+    <nav class="cluster cluster--between" aria-label="Sessions">
+      {% if previous_session %}
+        <a class="btn btn--sm btn--ghost" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk previous_session.number %}" rel="prev">{% include 'pmc/_icon.html' with name='chevron-left' class_name='icon--sm' %}Session {{ previous_session.number }}</a>
+      {% else %}
+        <span></span>
+      {% endif %}
+      {% if next_session %}
+        <a class="btn btn--sm btn--ghost" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk next_session.number %}" rel="next">Session {{ next_session.number }}{% if next_session.is_proposed %} (Preview){% endif %}{% include 'pmc/_icon.html' with name='chevron-right' class_name='icon--sm' %}</a>
+      {% endif %}
+    </nav>
+  {% endif %}
+
+  {% if selected_tier %}
+    {% if tiers|length > 1 %}
+      <nav class="segmented" aria-label="Tiers">
+        {% for tier in tiers %}
+          <a class="segmented__option" href="?tier={{ tier.level }}"{% if tier.level == selected_tier.level %} aria-current="page"{% endif %} data-preserve-scroll>{{ tier.name }}{% if tier.is_viewer_tier %} (you){% endif %}</a>
+        {% endfor %}
+      </nav>
+    {% endif %}
+
+    <div class="section-heading">
+      <div class="cluster">
+        <h2>{{ selected_tier.name }}</h2>
+        <span class="subheading">{{ selected_tier.summaries|length }} {% if session.is_proposed %}preview {% endif %}box{{ selected_tier.summaries|length|pluralize:"es" }}</span>
+      </div>
+      {% if tiers|length > 1 %}
+        <a class="section-heading__action" href="{% url 'pmc-pg-box-league-boxes' playgroup.slug league.pk session.number %}">All boxes{% include 'pmc/_icon.html' with name='chevron-right' class_name='icon--sm' %}</a>
+      {% endif %}
+    </div>
+    <div class="grid box-tier">
+      {% for summary in selected_tier.summaries %}
+        {% include 'pmc/_box-standings.html' %}
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="card muted">No boxes in this session.</div>
+  {% endif %}
+{% else %}
+  <div class="card muted">No sessions yet. Boxes will show up here when the first session starts.</div>
+{% endif %}
+
+{% if waiting_members %}
+  {% include 'pmc/_box-waiting-members.html' %}
+{% endif %}

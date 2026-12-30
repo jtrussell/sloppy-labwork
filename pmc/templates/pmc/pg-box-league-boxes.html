@@ -1,0 +1,40 @@
+{% extends "pmc/_base.html" %}
+{% load static %}
+
+{% block extra_head %}
+  <link rel="stylesheet" href="{% static 'pmc/css/box-league.css' %}">
+{% endblock %}
+
+{% block staff_strip %}{% if session.is_proposed %}{% include 'pmc/_staff-strip.html' with label='Staff preview' %}{% endif %}{% endblock %}
+
+{% block content %}
+  <a class="text-link" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk session.number %}">{% include 'pmc/_icon.html' with name='chevron-left' class_name='icon--sm' %}{{ league.name }}</a>
+  <div class="page-header">
+    <h1>All Boxes</h1>
+  </div>
+  <ul class="meta">
+    <li>Session {{ session.number }}</li>
+    {% if session.is_proposed %}
+      <li>Preview</li>
+    {% elif session.starts_on %}
+      <li>{{ session.starts_on|date:"SHORT_DATE_FORMAT" }} – {{ session.ends_on|date:"SHORT_DATE_FORMAT" }}</li>
+    {% endif %}
+    {% if session.is_completed %}<li>Completed</li>{% endif %}
+    <li>{{ tiers|length }} tier{{ tiers|length|pluralize }}</li>
+    <li>{{ box_summaries|length }} box{{ box_summaries|length|pluralize:"es" }}</li>
+  </ul>
+
+  {% for tier in tiers %}
+    <div class="section-heading">
+      <h2>{{ tier.name }}{% if tier.is_viewer_tier %} (you){% endif %}</h2>
+      <span class="subheading">{{ tier.summaries|length }} {% if session.is_proposed %}preview {% endif %}box{{ tier.summaries|length|pluralize:"es" }}</span>
+    </div>
+    <div class="grid box-tier">
+      {% for summary in tier.summaries %}
+        {% include 'pmc/_box-standings.html' %}
+      {% endfor %}
+    </div>
+  {% empty %}
+    <div class="card muted">No boxes in this session.</div>
+  {% endfor %}
+{% endblock %}

@@ -103,6 +103,8 @@ urlpatterns = [
          views.start_box_league_session, name='pmc-pg-box-league-start'),
     path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/',
          views.playgroup_box_league_session, name='pmc-pg-box-league-session'),
+    path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/boxes/',
+         views.playgroup_box_league_boxes, name='pmc-pg-box-league-boxes'),
     path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/boxes/<int:box_id>/',
          views.playgroup_box_league_box, name='pmc-pg-box-league-box'),
     path('pg/<slug:slug>/box-leagues/<int:league_id>/sessions/<int:number>/assign/',

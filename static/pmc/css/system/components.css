@@ -1472,7 +1472,8 @@ a.player__name {
   border-bottom: 0;
 }
 
-a.list__item:hover .list__title {
+a.list__item:hover .list__title,
+a.list__body:hover .list__title {
   color: var(--color-primary);
 }
 
@@ -1482,6 +1483,11 @@ a.list__item:hover .list__title {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+}
+
+a.list__body {
+  color: inherit;
+  text-decoration: none;
 }
 
 .list__title {

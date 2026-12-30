@@ -659,18 +659,180 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
             self.assertIn('Box leagues are only available to playgroup members.',
                           self.message_texts(response))
 
+    def sessions_tab_url(self):
+        return self.league_url('pmc-pg-box-league-manage') + '?tab=sessions'
+
     def test_organizer_tools_are_sent_to_staff_only(self):
         self.start_next_session()
-        session_page_url = self.league_url('pmc-pg-box-league-detail')
         self.client.force_login(self.organizer.user)
-        organizer_response = self.client.get(session_page_url, follow=True)
+        organizer_response = self.client.get(self.sessions_tab_url())
         self.assertContains(organizer_response, 'place-player-dialog')
         self.assertIsNotNone(organizer_response.context['assignment_form'])
         self.client.force_login(self.player(1).user)
-        player_response = self.client.get(session_page_url, follow=True)
+        self.assertNotEqual(self.client.get(self.sessions_tab_url()).status_code, 200)
+        player_response = self.client.get(self.league_url('pmc-pg-box-league-detail'), follow=True)
         self.assertNotContains(player_response, 'place-player-dialog')
         self.assertIsNone(player_response.context['assignment_form'])
         self.assertIsNone(player_response.context['add_box_form'])
+
+    def test_running_session_page_has_no_staff_card(self):
+        session = self.start_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertNotContains(response, 'card--staff')
+        self.assertNotContains(response, 'place-player-dialog')
+        self.assertIsNone(response.context['assignment_form'])
+        self.assertContains(response, self.league_url('pmc-pg-box-league-manage'))
+
+    def test_preview_page_keeps_its_staff_card(self):
+        proposal = self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', proposal.number))
+        self.assertContains(response, 'card--staff')
+        self.assertContains(response, 'Start Session')
+        self.assertContains(response, 'Discard preview')
+        self.assertContains(response, 'place-player-dialog')
+
+    def test_sessions_tab_offers_organizer_actions_on_the_running_session_only(self):
+        first_session = self.start_next_session()
+        second_session = self.start_next_session()
+        self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.sessions_tab_url())
+        self.assertEqual(response.context['organized_session'], second_session)
+        self.assertContains(response, f'Actions for session {second_session.number}')
+        self.assertNotContains(response, f'Actions for session {first_session.number}')
+        self.assertContains(response, 'Actions for session', count=1)
+        for dialog_id in ('place-player-dialog', 'add-box-dialog', 'rename-tier-dialog'):
+            self.assertContains(response, f'id="{dialog_id}"')
+        self.assertContains(response, self.league_url('pmc-pg-box-league-assign', second_session.number))
+        self.assertContains(response, 'name="return_to" value="sessions"')
+
+    def test_sessions_tab_has_no_organizer_actions_without_a_running_session(self):
+        self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.sessions_tab_url())
+        self.assertNotIn('organized_session', response.context)
+        self.assertNotContains(response, 'Actions for session')
+        self.assertNotContains(response, 'place-player-dialog')
+
+    def test_players_tab_does_not_carry_the_session_dialogs(self):
+        self.start_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-manage'))
+        self.assertNotContains(response, 'place-player-dialog')
+
+    def test_actions_from_the_sessions_tab_return_to_it(self):
+        session = self.start_next_session()
+        bronze = self.summary_named(session, 'Bronze').box
+        self.client.force_login(self.organizer.user)
+
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', session.number), {
+            'member': self.player(1).pk,
+            'box': bronze.pk,
+            'return_to': 'sessions',
+        })
+        self.assertRedirects(response, self.sessions_tab_url())
+        self.assertEqual(self.box_names_by_username(session)['player1'], 'Bronze')
+
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-box-add', session.number),
+            {'level': bronze.level, 'return_to': 'sessions'})
+        self.assertRedirects(response, self.sessions_tab_url())
+
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-tier-rename', session.number),
+            {'level': 1, 'name': 'Platinum', 'return_to': 'sessions'})
+        self.assertRedirects(response, self.sessions_tab_url())
+        self.assertEqual(session.tiers.get(level=1).name, 'Platinum')
+
+        response = self.client.post(
+            self.league_url('pmc-pg-box-league-assign', session.number), {'return_to': 'sessions'})
+        self.assertRedirects(response, self.sessions_tab_url())
+
+    def test_sessions_tab_return_is_ignored_for_a_preview(self):
+        proposal = self.league.plan_next_session()
+        self.client.force_login(self.organizer.user)
+        response = self.client.post(self.league_url('pmc-pg-box-league-assign', proposal.number), {
+            'member': self.player(1).pk,
+            'box': self.summary_named(proposal, 'Bronze').box.pk,
+            'return_to': 'sessions',
+        })
+        self.assertRedirects(response, self.league_url('pmc-pg-box-league-session', proposal.number))
+
+    def test_session_page_puts_the_next_step_above_the_description_and_boxes(self):
+        self.league.description = 'Meet **Thursdays** at 6pm.'
+        self.league.save()
+        session = self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        page = self.client.get(self.league_url('pmc-pg-box-league-session', session.number)).content.decode()
+        self.assertLess(page.index('next-step'), page.index('<div class="split">'))
+        self.assertLess(page.index('<div class="split">'), page.index('<strong>Thursdays</strong>'))
+        self.assertLess(page.index('<strong>Thursdays</strong>'), page.index('aria-label="Tiers"'))
+
+    def test_session_page_without_a_description_is_one_column(self):
+        session = self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertNotContains(response, 'class="split"')
+        self.assertContains(response, 'aria-label="Tiers"')
+
+    def test_all_boxes_page_shows_every_tier(self):
+        session = self.start_next_session()
+        self.client.force_login(self.player(5).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-boxes', session.number))
+        self.assertEqual([tier.name for tier in response.context['tiers']], ['Gold', 'Silver', 'Bronze'])
+        for box_name in ('Gold', 'Silver', 'Bronze'):
+            self.assertContains(response, self.box_url(session, box_name))
+        self.assertContains(response, 'Silver (you)')
+        self.assertContains(response, self.league_url('pmc-pg-box-league-session', session.number))
+        active_names = [str(link['name']) for link in response.context['nav_links'] if link['is_active']]
+        self.assertEqual(active_names, ['Play'])
+
+    def test_all_boxes_page_groups_pyramid_boxes_by_tier(self):
+        self.use_pyramid()
+        session = self.start_next_session()
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-boxes', session.number))
+        self.assertEqual(
+            [[summary.name for summary in tier.summaries] for tier in response.context['tiers']],
+            [['Gold'], ['Silver A', 'Silver B']])
+        self.assertContains(response, '2 boxes')
+
+    def test_session_page_links_to_all_boxes_when_there_are_several_tiers(self):
+        session = self.start_next_session()
+        all_boxes_url = self.league_url('pmc-pg-box-league-boxes', session.number)
+        self.client.force_login(self.player(1).user)
+        response = self.client.get(self.league_url('pmc-pg-box-league-session', session.number))
+        self.assertContains(response, f'href="{all_boxes_url}"')
+
+        small_league = BoxLeague.objects.create(
+            playgroup=self.playgroup, name='Small League', target_box_size=4)
+        for number in (1, 2, 3):
+            small_league.join(self.player(number))
+        small_league.plan_next_session()
+        small_session = small_league.start_session(date(2026, 10, 1), date(2026, 11, 1))
+        small_league_urls = {'slug': self.playgroup.slug, 'league_id': small_league.pk, 'number': small_session.number}
+        response = self.client.get(reverse('pmc-pg-box-league-session', kwargs=small_league_urls))
+        self.assertEqual(len(response.context['tiers']), 1)
+        small_all_boxes_url = reverse('pmc-pg-box-league-boxes', kwargs=small_league_urls)
+        self.assertNotIn(f'href="{small_all_boxes_url}"', response.content.decode())
+
+    def test_all_boxes_page_of_a_preview_is_hidden_from_players(self):
+        proposal = self.league.plan_next_session()
+        all_boxes_url = self.league_url('pmc-pg-box-league-boxes', proposal.number)
+        self.client.force_login(self.player(1).user)
+        self.assertEqual(self.client.get(all_boxes_url).status_code, 404)
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(all_boxes_url)
+        self.assertContains(response, 'staff-strip')
+        self.assertContains(response, 'View box')
+
+    def test_all_boxes_page_redirects_non_members(self):
+        session = self.start_next_session()
+        self.client.force_login(User.objects.create_user(username='outsider'))
+        response = self.client.get(self.league_url('pmc-pg-box-league-boxes', session.number))
+        self.assertRedirects(response, reverse('pmc-pg-detail', args=[self.playgroup.slug]))
 
     def test_nav_and_playgroup_page_show_box_leagues_when_enabled(self):
         self.client.force_login(self.player(1).user)
@@ -761,7 +923,6 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         response = self.client.get(active_session_url)
         self.assertNotContains(response, preview_url)
         self.assertNotContains(response, 'Preview')
-        self.assertIsNone(response.context['proposal'])
         self.assertIsNone(response.context['next_session'])
 
     def test_first_preview_is_hidden_from_players(self):
@@ -772,11 +933,12 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertContains(response, 'No sessions yet')
         self.assertNotContains(response, self.league_url('pmc-pg-box-league-session', proposal.number))
 
-    def test_staff_reach_the_preview_from_the_current_session(self):
+    def test_staff_reach_the_preview_from_the_sessions_tab_and_the_current_session(self):
         session = self.start_next_session()
         active_session_url = self.league_url('pmc-pg-box-league-session', session.number)
         self.client.force_login(self.organizer.user)
-        self.assertContains(self.client.get(active_session_url), 'Preview Next Session')
+        self.assertNotContains(self.client.get(active_session_url), 'Preview Next Session')
+        self.assertContains(self.client.get(self.sessions_tab_url()), 'Preview Next Session')
 
         response = self.client.post(self.league_url('pmc-pg-box-league-plan'), follow=True)
         proposal = self.league.get_proposed_session()
@@ -787,14 +949,19 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         self.assertContains(response, 'staff-strip')
         self.assertRedirects(self.client.get(self.league_url('pmc-pg-box-league-detail')), active_session_url)
         response = self.client.get(active_session_url)
+        self.assertContains(response, preview_url)
+        self.assertContains(response, f'Session {proposal.number} (Preview)')
+        response = self.client.get(self.sessions_tab_url())
         self.assertContains(response, 'Review Preview')
         self.assertContains(response, preview_url)
 
-    def test_staff_preview_the_first_session_from_an_empty_league_page(self):
+    def test_staff_preview_the_first_session_from_the_sessions_tab(self):
         self.client.force_login(self.organizer.user)
         response = self.client.get(self.league_url('pmc-pg-box-league-detail'))
         self.assertContains(response, 'No sessions yet')
-        self.assertContains(response, 'Preview Next Session')
+        self.assertNotContains(response, 'Preview Next Session')
+        self.assertContains(response, self.league_url('pmc-pg-box-league-manage'))
+        self.assertContains(self.client.get(self.sessions_tab_url()), 'Preview Next Session')
 
     def departure_url(self):
         return self.league_url('pmc-pg-box-league-leave')
@@ -1504,15 +1671,20 @@ class BoxLeagueViewTests(BoxLeagueTestBase):
         })
         self.assertRedirects(response, self.league_url('pmc-pg-box-league-session', session.number))
 
+    def test_preview_dialogs_carry_the_tier_in_view(self):
+        proposal = self.league.plan_next_session()
+        bronze = self.summary_named(proposal, 'Bronze').box
+        self.client.force_login(self.organizer.user)
+        response = self.client.get(
+            self.league_url('pmc-pg-box-league-session', proposal.number), {'tier': bronze.level})
+        self.assertContains(response, f'name="tier" value="{bronze.level}"')
+
     def test_staff_actions_return_to_the_tier_in_view(self):
         session = self.start_next_session()
         bronze = self.summary_named(session, 'Bronze').box
         session_url = self.league_url('pmc-pg-box-league-session', session.number)
         bronze_tier_url = f'{session_url}?tier={bronze.level}'
         self.client.force_login(self.organizer.user)
-
-        response = self.client.get(bronze_tier_url)
-        self.assertContains(response, f'name="tier" value="{bronze.level}"')
 
         response = self.client.post(self.league_url('pmc-pg-box-league-assign', session.number), {
             'member': self.player(1).pk,

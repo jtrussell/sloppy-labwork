@@ -20,20 +20,45 @@
     <ul class="card list">
       {% for session in sessions %}
         <li>
-          <a class="list__item" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk session.number %}">
-            <span class="list__body">
-              <span class="list__title">Session {{ session.number }}</span>
-              {% if session.starts_on %}
-                <span class="muted text-sm">{{ session.starts_on|date:"SHORT_DATE_FORMAT" }} – {{ session.ends_on|date:"SHORT_DATE_FORMAT" }}</span>
-              {% endif %}
-            </span>
-            <span class="list__hint">{{ session.get_status_display }}</span>
-          </a>
+          {% if session == organized_session %}
+            <div class="list__item">
+              <a class="list__body" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk session.number %}">
+                <span class="list__title">Session {{ session.number }}</span>
+                {% if session.starts_on %}
+                  <span class="muted text-sm">{{ session.starts_on|date:"SHORT_DATE_FORMAT" }} – {{ session.ends_on|date:"SHORT_DATE_FORMAT" }}</span>
+                {% endif %}
+              </a>
+              <span class="list__hint">{{ session.get_status_display }}</span>
+              <details class="action-menu" data-menu>
+                <summary class="action-menu__trigger action-menu__trigger--staff" aria-label="Actions for session {{ session.number }}">{% include 'pmc/_icon.html' with name='more' %}</summary>
+                <div class="action-menu__list">
+                  <button type="button" class="action-menu__item" data-dialog-open="place-player-dialog">Place a player&hellip;</button>
+                  <button type="button" class="action-menu__item" data-dialog-open="add-box-dialog">Add a box&hellip;</button>
+                  {% if rename_tier_form.fields.level.choices %}
+                    <button type="button" class="action-menu__item" data-dialog-open="rename-tier-dialog">Rename a tier&hellip;</button>
+                  {% endif %}
+                </div>
+              </details>
+            </div>
+          {% else %}
+            <a class="list__item" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk session.number %}">
+              <span class="list__body">
+                <span class="list__title">Session {{ session.number }}</span>
+                {% if session.starts_on %}
+                  <span class="muted text-sm">{{ session.starts_on|date:"SHORT_DATE_FORMAT" }} – {{ session.ends_on|date:"SHORT_DATE_FORMAT" }}</span>
+                {% endif %}
+              </span>
+              <span class="list__hint">{{ session.get_status_display }}</span>
+            </a>
+          {% endif %}
         </li>
       {% empty %}
         <li class="muted">No sessions yet. Preview the first one to check the boxes before it starts.</li>
       {% endfor %}
     </ul>
+    {% if organized_session %}
+      {% include 'pmc/_box-organizer-dialogs.html' with session=organized_session %}
+    {% endif %}
   {% else %}
     <div class="section-heading">
       <h2>Players</h2>
@@ -104,7 +129,7 @@
         </tbody>
       </table>
     </div>
-    <p class="muted text-sm">To move a player between boxes, use Place a player on the session page.</p>
+    <p class="muted text-sm">To move a player between boxes, use Place a player on the Sessions tab.</p>
 
     <dialog id="add-player-dialog" class="dialog" aria-labelledby="add-player-dialog-title">
       <form method="POST" action="{% url 'pmc-pg-box-league-member-add' playgroup.slug league.pk %}">

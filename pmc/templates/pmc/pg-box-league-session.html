@@ -27,77 +27,48 @@
     <li>{{ league.session_length_months }}-month sessions</li>
   </ul>
 
-  {% if league.description %}
-    <div class="card prose">
-      {{ league.description|markdown_sanitized }}
-    </div>
-  {% endif %}
-
   {% if playgroup_member %}
     {% include 'pmc/_box-next-step.html' %}
   {% endif %}
 
-  {% if playgroup_member.is_staff and not session.is_completed %}
+  {% if playgroup_member.is_staff and session.is_proposed %}
     <div class="card card--staff staff-only">
       <p class="staff-tag">Staff</p>
       <div class="next-step__body">
         <p>
-          {% if session.is_proposed %}
-            <strong>Preview of session {{ session.number }}.</strong>
-            {{ placed_player_count }} player{{ placed_player_count|pluralize }} placed in {{ box_summaries|length }} box{{ box_summaries|length|pluralize:"es" }}.
-            Only staff can see this until the session starts.
-            {% if confirmed_lineup_count is not None %}<br><span class="text-sm">{{ confirmed_lineup_count }} of {{ placed_player_count }} have submitted decks for this session.</span>{% endif %}
-            {% if is_stale_proposal %}<br><span class="text-sm">Results or players have changed since this preview was made. Rebalance to use the latest roster and standings.</span>{% endif %}
-          {% elif proposal %}
-            <strong>Session {{ proposal.number }} preview is ready.</strong> Review the boxes, then start the session.
-          {% else %}
-            <strong>Organizer tools</strong>
-          {% endif %}
+          <strong>Preview of session {{ session.number }}.</strong>
+          {{ placed_player_count }} player{{ placed_player_count|pluralize }} placed in {{ box_summaries|length }} box{{ box_summaries|length|pluralize:"es" }}.
+          Only staff can see this until the session starts.
+          {% if confirmed_lineup_count is not None %}<br><span class="text-sm">{{ confirmed_lineup_count }} of {{ placed_player_count }} have submitted decks for this session.</span>{% endif %}
+          {% if is_stale_proposal %}<br><span class="text-sm">Results or players have changed since this preview was made. Rebalance to use the latest roster and standings.</span>{% endif %}
         </p>
         <div class="next-step__actions">
-          {% if session.is_proposed %}
-            <a class="btn btn--staff btn--solid" href="{% url 'pmc-pg-box-league-start' playgroup.slug league.pk %}">Start Session</a>
-          {% elif proposal %}
-            <a class="btn btn--staff" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk proposal.number %}">Review Preview</a>
-          {% else %}
-            <form method="POST" action="{% url 'pmc-pg-box-league-plan' playgroup.slug league.pk %}">
-              {% csrf_token %}
-              <button class="btn btn--staff" type="submit">Preview Next Session</button>
-            </form>
-          {% endif %}
-          {% if session %}
+          <a class="btn btn--staff btn--solid" href="{% url 'pmc-pg-box-league-start' playgroup.slug league.pk %}">Start Session</a>
           <details class="action-menu" data-menu>
             <summary class="action-menu__trigger action-menu__trigger--staff" aria-label="Organizer actions">{% include 'pmc/_icon.html' with name='more' %}</summary>
             <div class="action-menu__list">
-              {% if session.is_proposed %}
-                <button
-                  type="button"
-                  class="action-menu__item"
-                  hx-post="{% url 'pmc-pg-box-league-rebalance' playgroup.slug league.pk %}"
-                  hx-vals='{"tier": "{{ selected_tier.level }}"}'
-                  hx-confirm="Place players again from the roster and the current standings? Players you placed by hand go back to their suggested boxes."
-                  data-preserve-scroll
-                >Rebalance from current standings</button>
-              {% endif %}
-              {% if session.is_proposed %}
-                <a class="action-menu__item" href="{% url 'pmc-pg-box-league-arrange' playgroup.slug league.pk %}">Arrange boxes</a>
-              {% endif %}
+              <button
+                type="button"
+                class="action-menu__item"
+                hx-post="{% url 'pmc-pg-box-league-rebalance' playgroup.slug league.pk %}"
+                hx-vals='{"tier": "{{ selected_tier.level }}"}'
+                hx-confirm="Place players again from the roster and the current standings? Players you placed by hand go back to their suggested boxes."
+                data-preserve-scroll
+              >Rebalance from current standings</button>
+              <a class="action-menu__item" href="{% url 'pmc-pg-box-league-arrange' playgroup.slug league.pk %}">Arrange boxes</a>
               <button type="button" class="action-menu__item" data-dialog-open="place-player-dialog">Place a player&hellip;</button>
               <button type="button" class="action-menu__item" data-dialog-open="add-box-dialog">Add a box&hellip;</button>
               {% if rename_tier_form.fields.level.choices %}
                 <button type="button" class="action-menu__item" data-dialog-open="rename-tier-dialog">Rename a tier&hellip;</button>
               {% endif %}
-              {% if session.is_proposed %}
-                <button
-                  type="button"
-                  class="action-menu__item action-menu__item--danger"
-                  hx-post="{% url 'pmc-pg-box-league-discard' playgroup.slug league.pk %}"
-                  hx-confirm="Discard this preview?"
-                >Discard preview</button>
-              {% endif %}
+              <button
+                type="button"
+                class="action-menu__item action-menu__item--danger"
+                hx-post="{% url 'pmc-pg-box-league-discard' playgroup.slug league.pk %}"
+                hx-confirm="Discard this preview?"
+              >Discard preview</button>
             </div>
           </details>
-          {% endif %}
         </div>
       </div>
     </div>
@@ -105,46 +76,16 @@
     {% include 'pmc/_box-organizer-dialogs.html' %}
   {% endif %}
 
-  {% if session %}
-    {% if previous_session or next_session %}
-      <nav class="cluster cluster--between" aria-label="Sessions">
-        {% if previous_session %}
-          <a class="btn btn--sm btn--ghost" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk previous_session.number %}" rel="prev">{% include 'pmc/_icon.html' with name='chevron-left' class_name='icon--sm' %}Session {{ previous_session.number }}</a>
-        {% else %}
-          <span></span>
-        {% endif %}
-        {% if next_session %}
-          <a class="btn btn--sm btn--ghost" href="{% url 'pmc-pg-box-league-session' playgroup.slug league.pk next_session.number %}" rel="next">Session {{ next_session.number }}{% if next_session.is_proposed %} (Preview){% endif %}{% include 'pmc/_icon.html' with name='chevron-right' class_name='icon--sm' %}</a>
-        {% endif %}
-      </nav>
-    {% endif %}
-
-    {% if selected_tier %}
-      {% if tiers|length > 1 %}
-        <nav class="segmented" aria-label="Tiers">
-          {% for tier in tiers %}
-            <a class="segmented__option" href="?tier={{ tier.level }}"{% if tier.level == selected_tier.level %} aria-current="page"{% endif %} data-preserve-scroll>{{ tier.name }}{% if tier.is_viewer_tier %} (you){% endif %}</a>
-          {% endfor %}
-        </nav>
-      {% endif %}
-
-      <div class="section-heading">
-        <h2>{{ selected_tier.name }}</h2>
-        <span class="subheading">{{ selected_tier.summaries|length }} {% if session.is_proposed %}preview {% endif %}box{{ selected_tier.summaries|length|pluralize:"es" }}</span>
+  {% if league.description %}
+    <div class="split">
+      <div class="card prose">
+        {{ league.description|markdown_sanitized }}
       </div>
-      <div class="grid box-tier">
-        {% for summary in selected_tier.summaries %}
-          {% include 'pmc/_box-standings.html' %}
-        {% endfor %}
+      <div class="stack">
+        {% include 'pmc/_box-session-boxes.html' %}
       </div>
-    {% else %}
-      <div class="card muted">No boxes in this session.</div>
-    {% endif %}
+    </div>
   {% else %}
-    <div class="card muted">No sessions yet. Boxes will show up here when the first session starts.</div>
-  {% endif %}
-
-  {% if waiting_members %}
-    {% include 'pmc/_box-waiting-members.html' %}
+    {% include 'pmc/_box-session-boxes.html' %}
   {% endif %}
 {% endblock %}

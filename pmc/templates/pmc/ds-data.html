@@ -110,6 +110,30 @@
   </li>
 </ul>
   {% end_kc_example %}
+  <p class="muted">
+    When a row has its own menu, the row stays a <code>div</code> and the link moves to
+    <code>a.list__body</code>, so the menu sits beside the link instead of inside it.
+  </p>
+  {% kc_example themed %}
+<ul class="card list">
+  <li>
+    <div class="list__item">
+      <a href="#" class="list__body">
+        <span class="list__title">Session 3</span>
+        <span class="muted text-sm">1 Nov – 30 Nov</span>
+      </a>
+      <span class="list__hint">Active</span>
+      <details class="action-menu" data-menu>
+        <summary class="action-menu__trigger" aria-label="Actions for session 3">{% include 'pmc/_icon.html' with name='more' %}</summary>
+        <div class="action-menu__list">
+          <button type="button" class="action-menu__item">Add a box&hellip;</button>
+          <button type="button" class="action-menu__item">Rename a tier&hellip;</button>
+        </div>
+      </details>
+    </div>
+  </li>
+</ul>
+  {% end_kc_example %}
 
   <h2>Pagination</h2>
   <p class="muted">Include <code>pmc/_pagination.html</code> with <code>page_obj</code>. Other query parameters are kept.</p>

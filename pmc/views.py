@@ -922,6 +922,7 @@ BoxBoardTier = namedtuple('BoxBoardTier', ['name', 'boxes'])
 BoxBoardBox = namedtuple('BoxBoardBox', ['summary', 'players'])
 BoxBoardPlayer = namedtuple('BoxBoardPlayer', ['member', 'origin', 'box_id'])
 BOX_BOARD_RETURN_TARGET = 'arrange'
+BOX_SESSIONS_TAB_RETURN_TARGET = 'sessions'
 TIER_ABOVE = -1
 TIER_BELOW = 1
 
@@ -979,10 +980,18 @@ def keep_selected_tier(request, url):
     return f'{url}?tier={tier}' if tier.isdigit() else url
 
 
-def return_to_box_board_or(request, session, fallback_url):
-    wants_the_board = request.POST.get('return_to') == BOX_BOARD_RETURN_TARGET
-    if wants_the_board and session is not None and session.is_proposed():
+def box_league_sessions_tab_url(league):
+    return f"{box_league_url(league, 'pmc-pg-box-league-manage')}?tab=sessions"
+
+
+def return_to_organizer_page_or(request, session, fallback_url):
+    return_target = request.POST.get('return_to')
+    if session is None:
+        return fallback_url
+    if return_target == BOX_BOARD_RETURN_TARGET and session.is_proposed():
         return box_league_url(session.league, 'pmc-pg-box-league-arrange')
+    if return_target == BOX_SESSIONS_TAB_RETURN_TARGET and session.is_active():
+        return box_league_sessions_tab_url(session.league)
     return fallback_url
 
 
@@ -1067,6 +1076,21 @@ def playgroup_box_league_session(request, slug, league_id, number):
     league = get_box_league_or_404(slug, league_id)
     return render_box_league_session(
         request, league, get_viewable_box_league_session_or_404(request, league, number))
+
+
+@login_required
+@requires_pg_feature(Feature.Keys.BOX_LEAGUES)
+@is_pg_member_or_redirect_to_playgroup(BOX_LEAGUES_NON_MEMBER_MESSAGE)
+def playgroup_box_league_boxes(request, slug, league_id, number):
+    league = get_box_league_or_404(slug, league_id)
+    session = get_viewable_box_league_session_or_404(request, league, number)
+    box_summaries = session.get_box_summaries(find_box_league_viewer(request, league))
+    return render(request, 'pmc/pg-box-league-boxes.html', {
+        'league': league,
+        'session': session,
+        'box_summaries': box_summaries,
+        'tiers': group_box_summaries_into_tiers(box_summaries),
+    })
 
 
 @login_required
@@ -1205,7 +1229,6 @@ def build_box_league_viewer_context(league, session, viewer_member, box_summarie
             if session is not None and session.is_active() and session.ends_on else None),
         'viewer_summary': viewer_summary,
         'viewer_standing': find_viewer_box_standing(viewer_summary, viewer_member),
-        'proposal': proposal if viewer_member is not None and viewer_member.is_staff else None,
         'is_on_roster': is_on_roster,
         'active_session': active_assignment.session if active_assignment else None,
         'viewer_is_playing': viewer_is_playing,
@@ -1248,9 +1271,8 @@ def render_box_league_session(request, league, session):
     assigned_member_ids = {
         standing.member.pk for summary in box_summaries for standing in summary.standings}
     waiting_members = find_box_league_waiting_members(league, assigned_member_ids)
-    is_session_open = session is not None and not session.is_completed()
     viewer_is_staff = viewer_member is not None and viewer_member.is_staff
-    can_organize_session = viewer_is_staff and is_session_open
+    can_organize_session = viewer_is_staff and session is not None and session.is_proposed()
     placed_player_count = len(assigned_member_ids)
     tiers = group_box_summaries_into_tiers(box_summaries)
     next_session = session.get_next_session() if session else None
@@ -1329,15 +1351,31 @@ def build_box_roster_rows(league, current_session):
     return rows
 
 
+def build_box_session_organizer_context(session):
+    if session is None:
+        return {}
+    return {
+        'organized_session': session,
+        'return_to': BOX_SESSIONS_TAB_RETURN_TARGET,
+        'assignment_form': BoxAssignmentForm(session=session, box_summaries=session.get_box_summaries()),
+        'add_box_form': BoxAddForm(session=session),
+        'rename_tier_form': BoxTierRenameForm(session=session),
+    }
+
+
 @login_required
 @requires_pg_feature(Feature.Keys.BOX_LEAGUES)
 @is_pg_staff
 def manage_playgroup_box_league(request, slug, league_id):
     league = get_box_league_or_404(slug, league_id)
-    current_session = league.get_active_session() or league.get_proposed_session()
+    active_session = league.get_active_session()
+    current_session = active_session or league.get_proposed_session()
+    active_tab = 'sessions' if request.GET.get('tab') == 'sessions' else 'players'
+    organized_session = active_session if active_tab == 'sessions' else None
     return render(request, 'pmc/pg-box-league-manage.html', {
+        **build_box_session_organizer_context(organized_session),
         'league': league,
-        'active_tab': 'sessions' if request.GET.get('tab') == 'sessions' else 'players',
+        'active_tab': active_tab,
         'sessions': league.sessions.order_by('-number'),
         'current_session': current_session,
         'proposal': league.get_proposed_session(),
@@ -1470,7 +1508,7 @@ def rebalance_box_league_session(request, slug, league_id):
         request,
         league.rebalance_proposal,
         _('Players placed again from the roster and the current standings.'),
-        return_to_box_board_or(
+        return_to_organizer_page_or(
             request, league.get_proposed_session(),
             keep_selected_tier(request, box_league_url(league, 'pmc-pg-box-league-proposal'))),
     )
@@ -1484,7 +1522,7 @@ def add_box_league_box(request, slug, league_id, number):
     league = get_box_league_or_404(slug, league_id)
     session = get_box_league_session_or_404(league, number)
     form = BoxAddForm(request.POST, session=session)
-    return_url = return_to_box_board_or(
+    return_url = return_to_organizer_page_or(
         request, session, keep_selected_tier(request, box_league_session_url(session)))
     if not form.is_valid():
         report_invalid_form(request, form)
@@ -1505,7 +1543,7 @@ def rename_box_league_tier(request, slug, league_id, number):
     league = get_box_league_or_404(slug, league_id)
     session = get_box_league_session_or_404(league, number)
     form = BoxTierRenameForm(request.POST, session=session)
-    return_url = return_to_box_board_or(
+    return_url = return_to_organizer_page_or(
         request, session, keep_selected_tier(request, box_league_session_url(session)))
     if not form.is_valid():
         report_invalid_form(request, form)
@@ -1531,7 +1569,7 @@ def remove_box_league_box(request, slug, league_id, number, box_id):
         request,
         lambda: league.remove_box(box),
         _('Box removed.'),
-        return_to_box_board_or(
+        return_to_organizer_page_or(
             request, session, keep_selected_tier(request, box_league_session_url(session))),
     )
 
@@ -1597,7 +1635,7 @@ def assign_box_league_player(request, slug, league_id, number):
     session = get_box_league_session_or_404(league, number)
     form = BoxAssignmentForm(
         request.POST, session=session, box_summaries=session.get_box_summaries())
-    return_url = return_to_box_board_or(
+    return_url = return_to_organizer_page_or(
         request, session, keep_selected_tier(request, box_league_session_url(session)))
     if not form.is_valid():
         report_invalid_form(request, form)
