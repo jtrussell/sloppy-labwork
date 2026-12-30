@@ -3,34 +3,30 @@
   {% if selectable %}
   <input type="checkbox" class="ts-pick-input sr-only" name="deck" value="{{ card.session_deck_id }}"{% if card.is_selected %} checked data-locked{% endif %}>
   {% endif %}
-  <span class="ts-deck__houses">
-    {% if deck.house_1 %}<img src="{{ deck.house_1.src }}" alt="" loading="lazy">{% endif %}
-    {% if deck.house_2 %}<img src="{{ deck.house_2.src }}" alt="" loading="lazy">{% endif %}
-    {% if deck.house_3 %}<img src="{{ deck.house_3.src }}" alt="" loading="lazy">{% endif %}
-    {% if deck.house_1 %}<span class="sr-only">Houses: {{ deck.house_1.name }}{% if deck.house_2 %}, {{ deck.house_2.name }}{% endif %}{% if deck.house_3 %}, {{ deck.house_3.name }}{% endif %}</span>{% endif %}
-  </span>
-  <span class="ts-deck__body">
-    <span class="ts-deck__name" title="{{ deck.name }}">{{ deck.name|default:deck.id }}</span>
-    <span class="ts-deck__meta">
-      {% if deck.set %}<span class="ts-deck__set">{{ deck.set.short_name }}</span>{% endif %}
-      <span class="ts-deck__links">
-        <a href="{{ deck.get_dok_url }}" target="_blank" rel="noopener" aria-label="Decks of KeyForge">DoK</a>
-        <a href="{{ deck.get_mv_url }}" target="_blank" rel="noopener" aria-label="Master Vault">MV</a>
-      </span>
-      {% if card.badges %}
-      <span class="ts-deck__mini-badges">
-        {% for badge in card.badges %}<span class="badge badge--small ts-status--{{ badge.kind }}{% if badge.is_featured %} ts-status--featured{% endif %}" title="{{ badge.label }}" aria-label="{{ badge.label }}">{% include "components/icon.html" with name=badge.icon %}{% if badge.short_label %}<span aria-hidden="true">{{ badge.short_label }}</span>{% endif %}</span>{% endfor %}
-      </span>
-      {% endif %}
+  <span class="ts-deck__name" title="{{ deck.name }}">{{ deck.name|default:deck.id }}</span>
+  <span class="ts-deck__meta">
+    <span class="ts-deck__houses">
+      {% if deck.house_1 %}<img src="{{ deck.house_1.src }}" alt="" loading="lazy">{% endif %}
+      {% if deck.house_2 %}<img src="{{ deck.house_2.src }}" alt="" loading="lazy">{% endif %}
+      {% if deck.house_3 %}<img src="{{ deck.house_3.src }}" alt="" loading="lazy">{% endif %}
+      {% if deck.house_1 %}<span class="sr-only">Houses: {{ deck.house_1.name }}{% if deck.house_2 %}, {{ deck.house_2.name }}{% endif %}{% if deck.house_3 %}, {{ deck.house_3.name }}{% endif %}</span>{% endif %}
+    </span>
+    {% if deck.set %}<span class="ts-deck__set">{{ deck.set.short_name }}</span>{% endif %}
+    <span class="ts-deck__links">
+      <a href="{{ deck.get_dok_url }}" target="_blank" rel="noopener" aria-label="Decks of KeyForge">DoK</a>
+      <a href="{{ deck.get_mv_url }}" target="_blank" rel="noopener" aria-label="Master Vault">MV</a>
     </span>
   </span>
-  <span class="ts-deck__aside">
-    {% if card.badges %}
-    <span class="ts-deck__badges">
-      {% for badge in card.badges %}<span class="badge ts-status--{{ badge.kind }}{% if badge.is_featured %} ts-status--featured{% endif %}">{% include "components/icon.html" with name=badge.icon %}{{ badge.label }}</span>{% endfor %}
-    </span>
+  {% if shows_status %}
+  <span class="ts-deck__status">
+    {% if card.status_badge %}
+    {% include 'trade_secrets/partials/deck-event.html' with badge=card.status_badge status_label=card.status_label %}
+    {% else %}
+    <span class="badge ts-status--{{ card.status }}">{{ card.status_label }}</span>
     {% endif %}
+    {% for badge in card.event_badges %}{% include 'trade_secrets/partials/deck-event.html' with status_label='' %}{% endfor %}
     {% if selectable %}<span class="ts-deck__pick-hint" aria-hidden="true"></span>{% endif %}
   </span>
+  {% endif %}
 </{% if selectable %}label{% else %}div{% endif %}>
 {% endwith %}

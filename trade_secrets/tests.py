@@ -1,4 +1,5 @@
 import importlib
+import re
 import uuid
 from unittest.mock import patch
 
@@ -893,6 +894,7 @@ class DeckSubmissionViewTests(SessionViewTestCase):
         response = self.client.get(url, {'version': own_version.pk})
         for deck in self.alice_decks[:3]:
             self.assertContains(response, deck.name)
+        self.assertNotContains(response, 'ts-deck__status')
         self.assertNotContains(self.client.get(url, {'version': their_version.pk}), 'Bob Deck 1')
 
     def test_lineup_endpoints_ignore_missing_or_invalid_ids(self, hydrate):
@@ -1501,7 +1503,7 @@ class WaveBadgeTests(SessionViewTestCase):
         self.client.force_login(self.alice)
         response = self.client.get(self.detail_url(session))
         self.assertContains(response, '2 decks banned')
-        self.assertContains(response, 'aria-label="Banned · Ban 1"')
+        self.assertContains(response, 'aria-label="Banned · Ban 1, show in history"')
         self.assertContains(response, 'ts-history__subtitle')
 
     def test_out_badge_shows_the_game_that_used_the_deck(self):
@@ -1518,6 +1520,45 @@ class WaveBadgeTests(SessionViewTestCase):
         self.assertEqual(
             (out_badge.kind, out_badge.icon, out_badge.label, out_badge.short_label),
             ('ineligible', 'play', 'Won game 1', '1W'))
+        self.assertEqual(out_badge.history_order, 2)
+        self.assertEqual(cards['Alice Deck 1'].status_label, 'Out')
+        self.assertIsNone(cards['Alice Deck 1'].status_badge)
+        self.assertEqual(cards['Alice Deck 1'].event_badges, [out_badge])
+
+    def test_status_badge_is_separate_from_other_events(self):
+        template = self.make_template(self.alice, 'submit:4', 'safe:1', 'steal:1', 'play:eligible', 'play')
+        session = self.start_session(template, self.alice, self.bob)
+        self.submit_both(session, self.alice_decks[:4], self.bob_decks[:4])
+        self.pick(session, HOST, self.alice_decks[0])
+        self.pick(session, GUEST, self.bob_decks[0])
+        self.pick(session, HOST, self.bob_decks[1])
+        self.pick(session, GUEST, self.alice_decks[1])
+        self.pick(session, HOST, self.alice_decks[0])
+        self.pick(session, GUEST, self.bob_decks[2])
+        view = build_session_view(session, self.alice)
+        cards = {card.deck.name: card for lineup in view.lineups for card in lineup.cards}
+        safed_card = cards['Alice Deck 1']
+        self.assertEqual((safed_card.status_label, safed_card.status_badge.history_order), ('Safed', 1))
+        self.assertEqual([badge.history_order for badge in safed_card.event_badges], [3])
+        stolen_card = cards['Alice Deck 2']
+        self.assertEqual((stolen_card.status_label, stolen_card.status_badge.history_order), ('Stolen', 2))
+        self.assertEqual(cards['Bob Deck 3'].status_label, 'Open')
+        self.assertEqual([badge.history_order for badge in cards['Bob Deck 3'].event_badges], [3])
+        self.assertEqual((cards['Alice Deck 4'].status_label, cards['Alice Deck 4'].event_badges), ('Open', []))
+
+    def test_every_history_link_points_at_a_history_entry(self):
+        session = self.start_session(self.system_template('hexad'), self.alice, self.bob)
+        self.submit_both(session, self.alice_decks, self.bob_decks)
+        self.pick(session, HOST, self.bob_decks[0])
+        self.pick(session, GUEST, self.alice_decks[0])
+        self.pick(session, HOST, self.alice_decks[1])
+        self.pick(session, GUEST, self.bob_decks[1])
+        self.client.force_login(self.alice)
+        content = self.client.get(self.detail_url(session)).content.decode()
+        linked_ids = set(re.findall(r'href="#(ts-history-\d+)"', content))
+        self.assertEqual(linked_ids, {'ts-history-1', 'ts-history-2'})
+        for linked_id in linked_ids:
+            self.assertIn(f'id="{linked_id}"', content)
 
 
 @override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)

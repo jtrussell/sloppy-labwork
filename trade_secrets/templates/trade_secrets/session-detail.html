@@ -128,7 +128,9 @@
 
   {% if view.action_state == 'submit-decks' or view.action_state == 'submit-decks-locked' %}
     {% if view.action_state == 'submit-decks-locked' %}
-    {% for lineup in view.lineups %}{% if lineup.is_mine or view.session.has_guest %}{% include 'trade_secrets/partials/lineup.html' %}{% endif %}{% endfor %}
+    <div class="ts-lineups">
+      {% for lineup in view.lineups %}{% if lineup.is_mine or view.session.has_guest %}{% include 'trade_secrets/partials/lineup.html' %}{% endif %}{% endfor %}
+    </div>
     <details class="ts-change-decks"{% if action_errors %} open{% endif %}>
       <summary class="button button-small">Change decks</summary>
       {% partial deck-forms %}
@@ -200,14 +202,16 @@
               <span class="ts-deck__name">{{ matchup.label }}</span>
               <span class="ts-matchup__decks">{% for seat in matchup.seat_decks %}<span>{{ seat.decks|join:", " }} <span class="text-muted">({{ seat.name }})</span></span>{% if not forloop.last %}<span class="ts-matchup__versus">vs</span>{% endif %}{% endfor %}</span>
             </span>
-            <span class="ts-deck__badges"><span class="ts-deck__pick-hint" aria-hidden="true"></span></span>
+            <span class="ts-deck__pick-hint" aria-hidden="true"></span>
           </label>
         </li>
         {% endfor %}
       </ul>
     </section>
     {% endif %}
-    {% for lineup in view.lineups %}{% include 'trade_secrets/partials/lineup.html' %}{% endfor %}
+    <div class="ts-lineups">
+      {% for lineup in view.lineups %}{% include 'trade_secrets/partials/lineup.html' %}{% endfor %}
+    </div>
     <div class="action-bar">
       <p class="action-bar__status" data-pick-status aria-live="polite">{% if view.has_pending_pick %}Locked in. You can change until {{ view.opponent_name }} locks in.{% else %}Tap a {{ view.pick_noun }} to select it, tap again to lock in.{% endif %}</p>
       <button type="submit" class="button button-primary" data-pick-submit>{% if view.has_pending_pick %}Update pick{% else %}Lock in{% endif %}</button>
@@ -223,7 +227,9 @@
       {% endif %}{% endfor %}
     </div>
     {% endif %}
-    {% for lineup in view.lineups %}{% include 'trade_secrets/partials/lineup.html' %}{% endfor %}
+    <div class="ts-lineups">
+      {% for lineup in view.lineups %}{% include 'trade_secrets/partials/lineup.html' %}{% endfor %}
+    </div>
   {% endif %}
 
   {% with tourney_match=session.tourney_match %}{% if tourney_match %}
@@ -248,7 +254,7 @@
     <summary class="ts-history__summary">History <span class="text-muted">({{ view.history|length }})</span></summary>
     <ol class="ts-history__list" role="list">
       {% for entry in view.history %}
-      <li class="ts-history__entry ts-history__entry--{{ entry.action }}">
+      <li class="ts-history__entry ts-history__entry--{{ entry.action }}" id="ts-history-{{ entry.order }}" tabindex="-1">
         <span class="ts-history__icon">{% include "components/icon.html" with name=entry.icon %}</span>
         <div class="ts-history__body">
           <p class="ts-history__title">{{ entry.title }}</p>

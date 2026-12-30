@@ -20,7 +20,7 @@
   {% else %}
   <ul class="ts-lineup__list" role="list">
     {% for card in lineup.cards %}
-    <li>{% include 'trade_secrets/partials/deck-card.html' with card=card selectable=card.is_selectable %}</li>
+    <li>{% include 'trade_secrets/partials/deck-card.html' with card=card selectable=card.is_selectable shows_status=True %}</li>
     {% empty %}
     <li class="ts-lineup__empty">No decks submitted yet.</li>
     {% endfor %}

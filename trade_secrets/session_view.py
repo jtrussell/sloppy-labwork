@@ -56,6 +56,18 @@ REVEAL_TITLES = {
 }
 
 
+STATUS_LABELS = {
+    DeckStatus.AVAILABLE: _('Open'),
+    DeckStatus.PLAYED: _('Open'),
+    DeckStatus.BANNED: _('Banned'),
+    DeckStatus.SAFED: _('Safed'),
+    DeckStatus.STOLEN: _('Stolen'),
+    DeckStatus.INELIGIBLE: _('Out'),
+}
+
+STATUSES_SET_BY_ONE_STEP = (DeckStatus.BANNED, DeckStatus.SAFED, DeckStatus.STOLEN)
+
+
 class Role:
     PLAYER = 'player'
     INVITEE = 'invitee'
@@ -80,6 +92,7 @@ class DeckBadge:
     kind: str
     icon: str
     label: str
+    history_order: int
     short_label: str = ''
     is_featured: bool = False
 
@@ -94,6 +107,21 @@ class DeckCard:
     is_selected: bool = False
     is_sidelined: bool = False
     has_anchor: bool = True
+
+    @property
+    def status_label(self):
+        return STATUS_LABELS[self.status]
+
+    @property
+    def status_badge(self):
+        if self.status not in STATUSES_SET_BY_ONE_STEP:
+            return None
+        return next((badge for badge in self.badges if badge.kind == self.status), None)
+
+    @property
+    def event_badges(self):
+        status_badge = self.status_badge
+        return [badge for badge in self.badges if badge is not status_badge]
 
 
 @dataclass
@@ -692,7 +720,8 @@ class SessionViewBuilder:
         short_label = _('{number}W').format(number=number) if deck_state.spent_by_winning else str(number)
         return DeckBadge(
             kind='ineligible', icon='play',
-            label=engine.ineligible_reason(self.state, deck_state), short_label=short_label,
+            label=engine.ineligible_reason(self.state, deck_state), history_order=deck_state.spent_at_order,
+            short_label=short_label,
             is_featured=deck_state.spent_at_order in self.featured_play_orders)
 
     def wave_badge(self, kind, icon, status_text, order):
@@ -700,7 +729,7 @@ class SessionViewBuilder:
         label = status_text
         if suffix:
             label = f'{status_text} · {engine.step_label(self.state.steps, self.state.steps[order])}'
-        return DeckBadge(kind=kind, icon=icon, label=label, short_label=suffix)
+        return DeckBadge(kind=kind, icon=icon, label=label, history_order=order, short_label=suffix)
 
     def game_badge(self, deck_state, order):
         step = self.state.steps[order]
@@ -710,17 +739,18 @@ class SessionViewBuilder:
         is_featured = order in self.featured_play_orders
         if order in self.state.banned_matchup_orders:
             return DeckBadge(kind='game-banned', icon='play', label=_('{tag} Banned').format(tag=tag),
-                             short_label=str(number))
+                             history_order=order, short_label=str(number))
         if order in self.state.undrawn_matchup_orders:
             return DeckBadge(kind='game-banned', icon='play', label=_('{tag} Not drawn').format(tag=tag),
-                             short_label=str(number))
+                             history_order=order, short_label=str(number))
         if winner is None:
-            return DeckBadge(kind='game', icon='play', label=tag, short_label=str(number), is_featured=is_featured)
+            return DeckBadge(kind='game', icon='play', label=tag, history_order=order,
+                             short_label=str(number), is_featured=is_featured)
         if self.played_by_winner(order, deck_state):
             return DeckBadge(kind='game', icon='play', label=_('{tag} Won').format(tag=tag),
-                             short_label=_('{number}W').format(number=number), is_featured=is_featured)
+                             history_order=order, short_label=_('{number}W').format(number=number), is_featured=is_featured)
         return DeckBadge(kind='game', icon='play', label=_('{tag} Lost').format(tag=tag),
-                         short_label=_('{number}L').format(number=number), is_featured=is_featured)
+                         history_order=order, short_label=_('{number}L').format(number=number), is_featured=is_featured)
 
     def played_by_winner(self, order, deck_state):
         revealed = next(entry for entry in self.state.history if entry.step.order == order)

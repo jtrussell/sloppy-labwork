@@ -20,6 +20,11 @@
   margin: var(--space-7) 0 var(--space-5);
 }
 
+.ts-status--available,
+.ts-status--played {
+  color: var(--color-text-muted);
+}
+
 .ts-status--standard {
   color: var(--color-accent);
 }
@@ -317,13 +322,31 @@
 
 
 /* Lineups and deck cards */
-.ts-lineup {
+.ts-lineups {
+  display: grid;
+  gap: var(--space-7);
   margin-bottom: var(--space-6);
-  transition: opacity var(--transition-default);
 }
 
-.ts-pick-form .ts-lineup:not(.ts-lineup--targetable) {
-  opacity: 0.75;
+.ts-lineup {
+  margin-bottom: var(--space-6);
+}
+
+.ts-lineups > .ts-lineup {
+  min-width: 0;
+  margin: 0;
+}
+
+@media (min-width: 750px) {
+  .ts-lineups {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: var(--space-5);
+  }
+
+  .ts-lineups > .ts-lineup:only-child {
+    grid-column: 1 / -1;
+  }
 }
 
 .ts-lineup__header {
@@ -331,6 +354,7 @@
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-4);
+  min-height: 1.25rem;
   margin-bottom: var(--space-3);
 }
 
@@ -361,6 +385,7 @@
 
 .ts-lineup__list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   margin: 0;
   padding: 0;
@@ -379,31 +404,15 @@
 .ts-deck {
   position: relative;
   display: grid;
-  grid-template-columns: 1.5rem minmax(0, 1fr) auto;
-  align-items: center;
-  gap: var(--space-4);
-  min-height: 4rem;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
   margin: 0;
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-4);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-surface);
   font-weight: var(--weight-regular);
   transition: border-color var(--transition-quick), box-shadow var(--transition-quick), opacity var(--transition-default), transform var(--transition-quick);
-}
-
-.ts-deck__houses {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-}
-
-.ts-deck__houses img {
-  display: block;
-  width: 20px;
-  height: 20px;
-  object-fit: contain;
 }
 
 .ts-deck__body {
@@ -413,32 +422,57 @@
 }
 
 .ts-deck__name {
-  display: -webkit-box;
   overflow: hidden;
   font-weight: var(--weight-bold);
   line-height: var(--leading-snug);
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ts-deck__meta,
+.ts-deck__status {
+  display: flex;
+  align-items: center;
+  height: 1.5rem;
 }
 
 .ts-deck__meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) var(--space-4);
+  gap: var(--space-4);
   font-size: var(--text-xs);
 }
 
+.ts-deck__status {
+  gap: var(--space-2);
+}
+
+.ts-deck__houses {
+  display: flex;
+  flex: none;
+  gap: var(--space-1);
+}
+
+.ts-deck__houses img {
+  display: block;
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+}
+
 .ts-deck__set {
+  overflow: hidden;
+  min-width: 0;
   color: var(--color-text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ts-deck__links {
   position: relative;
   z-index: 1;
   display: inline-flex;
+  flex: none;
   gap: var(--space-2);
+  margin-left: auto;
 }
 
 .ts-deck__links a {
@@ -454,41 +488,25 @@
   background: color-mix(in srgb, var(--color-accent) 15%, transparent);
 }
 
-.ts-deck__aside {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: var(--space-2);
+.ts-deck__event {
+  position: relative;
+  z-index: 1;
+  min-height: 1.2rem;
+  text-decoration: none;
 }
 
-.ts-deck__badges {
-  display: none;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: var(--space-2);
+.ts-deck__event::after {
+  content: '';
+  position: absolute;
+  inset: calc(-1 * var(--space-2)) calc(-1 * var(--space-1));
 }
 
-.ts-deck__mini-badges {
-  display: inline-flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: var(--space-2);
+.ts-deck__event:not(.ts-status--featured):hover {
+  background-color: color-mix(in srgb, currentColor var(--tint-strong), transparent);
+}
+
+.ts-deck__pick-hint {
   margin-left: auto;
-}
-
-.badge--small .icon {
-  width: 0.85rem;
-  height: 0.85rem;
-}
-
-@media (min-width: 550px) {
-  .ts-deck__badges {
-    display: flex;
-  }
-
-  .ts-deck__mini-badges {
-    display: none;
-  }
 }
 
 .ts-deck--banned {
@@ -515,6 +533,9 @@
 
 .ts-deck--facedown {
   grid-template-columns: 1.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-4);
+  height: calc(1em * var(--leading-snug) + 3rem + 2 * var(--space-2));
   color: var(--color-text-subtle);
   background: repeating-linear-gradient(135deg, var(--color-surface), var(--color-surface) 8px, var(--color-bg) 8px, var(--color-bg) 16px);
   border-style: dashed;
@@ -529,12 +550,14 @@
 }
 
 .ts-deck--selectable {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-accent) calc(var(--tint-subtle) / 2), var(--color-surface));
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 
 .ts-deck--selectable:hover {
-  border-color: var(--color-border-strong);
+  border-color: var(--color-accent);
 }
 
 .ts-deck--selectable:has(.ts-pick-input:focus-visible) {
@@ -544,7 +567,7 @@
 
 .ts-deck--selectable.is-selected {
   border: 2px dashed var(--color-accent);
-  padding: calc(var(--space-3) - 1px) calc(var(--space-4) - 1px);
+  padding: calc(var(--space-4) - 1px);
   transform: translateY(-1px);
 }
 
@@ -572,6 +595,18 @@
 
 .ts-matchup {
   grid-template-columns: 1.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.ts-matchup .ts-deck__pick-hint {
+  display: none;
+}
+
+@media (min-width: 550px) {
+  .ts-matchup .ts-deck__pick-hint {
+    display: inline;
+  }
 }
 
 .ts-matchup__label {
@@ -1033,6 +1068,13 @@
   grid-template-columns: 2rem 1fr;
   gap: var(--space-4);
   margin: 0;
+  border-radius: var(--radius-md);
+  transition: background-color var(--transition-default), box-shadow var(--transition-default);
+}
+
+.ts-history__entry.is-highlighted {
+  background-color: color-mix(in srgb, var(--color-accent) var(--tint-strong), transparent);
+  box-shadow: 0 0 0 var(--space-3) color-mix(in srgb, var(--color-accent) var(--tint-strong), transparent);
 }
 
 .ts-history__icon {

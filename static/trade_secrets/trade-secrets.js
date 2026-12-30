@@ -1,4 +1,5 @@
 (function () {
+  const HISTORY_HIGHLIGHT_DURATION_MS = 2000
   const selectionOrderByForm = new WeakMap()
 
   function checkedPickInputs(form) {
@@ -116,6 +117,23 @@
     }
   }
 
+  function showHistoryEntry(entry) {
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    entry.closest('details').open = true
+    entry.scrollIntoView({ block: 'center', behavior: prefersReducedMotion ? 'auto' : 'smooth' })
+    entry.focus({ preventScroll: true })
+    entry.classList.add('is-highlighted')
+    window.setTimeout(() => entry.classList.remove('is-highlighted'), HISTORY_HIGHLIGHT_DURATION_MS)
+  }
+
+  function followHistoryLink(link, event) {
+    const entry = document.querySelector(link.getAttribute('href'))
+    if (entry) {
+      event.preventDefault()
+      showHistoryEntry(entry)
+    }
+  }
+
   function initialize(scope) {
     scope.querySelectorAll('.step-rail').forEach(centerCurrentRailStep)
     scope.querySelectorAll('#ts-board').forEach(markFreshReveal)
@@ -126,6 +144,10 @@
     const pickInput = event.target.closest('.ts-pick-input')
     if (pickInput && event.target === pickInput) {
       handlePickTap(pickInput, event)
+    }
+    const historyLink = event.target.closest('[data-history-link]')
+    if (historyLink) {
+      followHistoryLink(historyLink, event)
     }
   })
 
