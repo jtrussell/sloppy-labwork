@@ -159,6 +159,23 @@ class TemplateDetailsForm(forms.Form):
         required=False, label=_('Description'), widget=forms.Textarea(attrs={'rows': 2}))
 
 
+class SuccessorChoiceField(forms.ModelChoiceField):
+    def label_from_instance(self, template):
+        if template.is_system:
+            return _('{name} (Standard)').format(name=template.name)
+        status = _('Archived') if template.is_archived else template.get_visibility_display()
+        return f'{template.name} ({status})'
+
+
+class TemplateSuccessorForm(forms.Form):
+    successor = SuccessorChoiceField(
+        queryset=None, required=False, label=_('Replaced by'), empty_label=_('No replacement'))
+
+    def __init__(self, template, *args, **kwargs):
+        super().__init__(*args, initial={'successor': template.successor_id}, **kwargs)
+        self.fields['successor'].queryset = template.successor_choices()
+
+
 def default_builder_steps():
     return [
         StepSpec(0, Action.SUBMIT, DEFAULT_SUBMIT_QUANTITY),

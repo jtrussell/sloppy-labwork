@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
-from django.db.models import F, Q
+from django.db.models import Count, Exists, F, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.crypto import get_random_string
 from django.utils.functional import cached_property
@@ -33,6 +34,11 @@ def generate_session_code():
             return code
 
 
+def count_per_template(queryset):
+    counts = queryset.filter(template=OuterRef('pk')).order_by().values('template').annotate(count=Count('pk'))
+    return Coalesce(Subquery(counts.values('count')), 0)
+
+
 @dataclass(frozen=True)
 class PreloadedLineup:
     deck_ids: tuple
@@ -42,6 +48,7 @@ class PreloadedLineup:
 class SessionTemplate(models.Model):
     class Visibility(models.TextChoices):
         PRIVATE = 'private', _('Private')
+        UNLISTED = 'unlisted', _('Unlisted')
         PUBLIC = 'public', _('Public')
 
     owner = models.ForeignKey(
@@ -54,6 +61,8 @@ class SessionTemplate(models.Model):
     visibility = models.CharField(
         max_length=10, choices=Visibility.choices, default=Visibility.PRIVATE)
     archived_on = models.DateTimeField(null=True, blank=True)
+    successor = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='predecessors')
     created_on = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -62,6 +71,9 @@ class SessionTemplate(models.Model):
             models.CheckConstraint(
                 condition=Q(owner__isnull=False) | Q(system_key__isnull=False),
                 name='trade_secrets_template_owner_or_system'),
+            models.CheckConstraint(
+                condition=Q(successor__isnull=True) | ~Q(successor=F('id')),
+                name='trade_secrets_template_not_own_successor'),
         ]
 
     def __str__(self):
@@ -77,6 +89,25 @@ class SessionTemplate(models.Model):
         if not user.is_authenticated:
             return cls.objects.filter(owner__isnull=True, archived_on__isnull=True)
         return cls.objects.filter(Q(owner__isnull=True) | Q(owner=user), archived_on__isnull=True)
+
+    @classmethod
+    def listed_in_community(cls):
+        return cls.objects.filter(
+            owner__isnull=False, visibility=cls.Visibility.PUBLIC, archived_on__isnull=True)
+
+    @classmethod
+    def community_ranked_for(cls, user):
+        return cls.listed_in_community().annotate(
+            joined_session_count=count_per_template(Session.objects.filter(guest__isnull=False)),
+            favorite_count=count_per_template(TemplateFavorite.objects.all()),
+            is_favorite=Exists(TemplateFavorite.objects.filter(template=OuterRef('pk'), user=user)),
+        ).order_by('-joined_session_count', '-favorite_count', 'name', 'pk')
+
+    @classmethod
+    def community_deck_counts(cls):
+        return TemplateStep.objects.filter(
+            template__in=cls.listed_in_community(), action=Action.SUBMIT,
+        ).order_by('quantity').values_list('quantity', flat=True).distinct()
 
     @classmethod
     def create_with_steps(cls, owner, name, description, step_specs):
@@ -110,13 +141,21 @@ class SessionTemplate(models.Model):
     def is_public(self):
         return self.visibility == self.Visibility.PUBLIC
 
+    @property
+    def is_shared(self):
+        return self.visibility != self.Visibility.PRIVATE
+
+    @property
+    def is_listed(self):
+        return self.is_public and not self.is_system and not self.is_archived
+
     def is_owned_by(self, user):
         return user.is_authenticated and self.owner_id == user.id
 
     def can_view(self, user):
         if self.is_system or self.is_owned_by(user):
             return True
-        return user.is_authenticated and self.is_public
+        return user.is_authenticated and self.is_shared
 
     def can_manage(self, user):
         return not self.is_system and self.is_owned_by(user)
@@ -125,7 +164,10 @@ class SessionTemplate(models.Model):
         return user.is_authenticated and self.can_view(user) and not self.is_archived
 
     def is_in_use(self):
-        return self.sessions.exists() or self.tournaments.exists()
+        return self.sessions.exists() or self.tournaments.exists() or self.is_used_by_box_league()
+
+    def is_used_by_box_league(self):
+        return self.box_leagues.exists() or self.box_league_sessions.exists()
 
     def can_delete(self, user):
         return self.can_manage(user) and self.is_archived and not self.is_in_use()
@@ -136,7 +178,42 @@ class SessionTemplate(models.Model):
 
     def unarchive(self):
         self.archived_on = None
-        self.save(update_fields=['archived_on'])
+        self.successor = None
+        self.save(update_fields=['archived_on', 'successor'])
+
+    def successor_choices(self):
+        return SessionTemplate.objects.filter(
+            Q(pk__in=SessionTemplate.usable_by(self.owner).values('pk')) | Q(pk=self.successor_id),
+        ).exclude(pk=self.pk)
+
+    def set_successor(self, successor):
+        if successor is not None:
+            if not self.is_archived:
+                raise ValidationError(_('Only archived templates can be replaced.'))
+            if not self.successor_choices().filter(pk=successor.pk).exists():
+                raise ValidationError(_('Choose one of your active templates or a standard one.'))
+        self.successor = successor
+        self.save(update_fields=['successor'])
+
+    def latest_successor(self):
+        visited_ids = {self.pk}
+        latest = self.successor
+        while latest is not None and latest.is_archived:
+            if latest.pk in visited_ids:
+                return None
+            visited_ids.add(latest.pk)
+            latest = latest.successor
+        return latest
+
+    def latest_successor_for(self, user):
+        latest = self.latest_successor() if self.is_archived else None
+        return latest if latest is not None and latest.can_view(user) else None
+
+    def set_favorite(self, user, is_favorite):
+        if is_favorite:
+            TemplateFavorite.objects.get_or_create(template=self, user=user)
+        else:
+            self.favorites.filter(user=user).delete()
 
     def update_details(self, name, description):
         self.name = name
@@ -156,6 +233,23 @@ class SessionTemplate(models.Model):
     @property
     def deck_count(self):
         return self.step_specs[0].quantity if self.step_specs else 0
+
+
+class TemplateFavorite(models.Model):
+    template = models.ForeignKey(
+        SessionTemplate, on_delete=models.CASCADE, related_name='favorites')
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name='trade_secrets_favorites')
+    created_on = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['template', 'user'], name='trade_secrets_unique_template_favorite'),
+        ]
+
+    def __str__(self):
+        return f'{self.user} favorited {self.template}'
 
 
 class TemplateStep(models.Model):

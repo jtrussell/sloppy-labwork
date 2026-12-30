@@ -2,10 +2,12 @@ import uuid
 from datetime import date
 from unittest import mock
 
+from django.contrib.auth.models import User
 from django.contrib.messages import get_messages
 from django.core.exceptions import PermissionDenied
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from decks.models import Deck, House, Set
 from lineups.models import Lineup, LineupVersion, LineupVersionDeck
@@ -58,6 +60,35 @@ class BoxLeagueTradeSecretsTestBase(BoxLeagueTestBase):
 
     def next_deck_ids(self, member):
         return tuple(self.league.get_roster_entry(member).next_lineup_decks.values_list('deck_id', flat=True))
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES)
+class BoxLeagueTemplateDeletionTests(BoxLeagueTradeSecretsTestBase):
+    def setUp(self):
+        super().setUp()
+        self.owner = User.objects.create_user('template-owner')
+        self.template = SessionTemplate.objects.create(
+            owner=self.owner, name='League Format', archived_on=timezone.now())
+
+    def test_unused_template_can_be_deleted(self):
+        self.assertTrue(self.template.can_delete(self.owner))
+
+    def test_template_chosen_by_a_league_cannot_be_deleted(self):
+        self.league.trade_secrets_template = self.template
+        self.league.save()
+        self.assert_delete_is_refused()
+
+    def test_template_used_by_a_past_league_session_cannot_be_deleted(self):
+        self.start_session_with(self.template)
+        self.assert_delete_is_refused()
+
+    def assert_delete_is_refused(self):
+        self.client.force_login(self.owner)
+        response = self.client.post(reverse('trade_secrets:template-delete', args=[self.template.code]))
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(SessionTemplate.objects.filter(pk=self.template.pk).exists())
+        response = self.client.get(reverse('trade_secrets:template-detail', args=[self.template.code]))
+        self.assertContains(response, "can't be deleted because a KeyChain box league uses it")
 
 
 class BoxLeagueSessionTemplateTests(BoxLeagueTradeSecretsTestBase):

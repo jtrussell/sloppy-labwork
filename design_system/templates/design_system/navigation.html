@@ -95,5 +95,9 @@
   {% ds_example no_markup %}
   {% include "components/step-rail.html" with steps=demo_steps mini=True label="Match steps" %}
   {% end_ds_example %}
+  <p>In a mini rail, give a step a <code>count</code> to show a number on a card-shaped tile instead of its icon, and a <code>count_label</code> that says what is counted.</p>
+  {% ds_example themed no_markup %}
+  {% include "components/step-rail.html" with steps=demo_counted_steps mini=True label="Format steps" %}
+  {% end_ds_example %}
 </section>
 {% endblock %}

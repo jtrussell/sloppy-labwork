@@ -27,6 +27,7 @@ class SessionTemplateAdmin(admin.ModelAdmin):
     list_filter = ['archived_on', 'created_on']
     search_fields = ['name', 'owner__username', 'code', 'system_key']
     readonly_fields = ['code', 'created_on']
+    raw_id_fields = ['successor']
     inlines = [TemplateStepInline]
 
 

@@ -51,6 +51,63 @@
     </details>
     {% endif %}
   </section>
+
+  <section class="stack stack--md" aria-labelledby="ts-community-title">
+    <h2 class="ts-section-title" id="ts-community-title">Community templates</h2>
+    {% if has_community_templates %}
+    <form class="ts-community__filters" role="search" method="get" action="{% url 'trade_secrets:home' %}"
+          hx-get="{% url 'trade_secrets:home' %}" hx-target="#community-results" hx-swap="innerHTML" hx-replace-url="true" hx-sync="this:replace"
+          hx-trigger="input delay:300ms from:#community-search, change from:#community-decks, change from:#community-favorites, submit">
+      <div class="field">
+        <label class="field__label" for="community-search">Search</label>
+        <input type="search" name="q" id="community-search" value="{{ search_query }}" placeholder="Template or owner">
+      </div>
+      <div class="field">
+        <label class="field__label" for="community-decks">Decks</label>
+        <select name="decks" id="community-decks">
+          <option value="">Any</option>
+          {% for deck_count in community_deck_counts %}<option value="{{ deck_count }}"{% if deck_count == selected_deck_count %} selected{% endif %}>{{ deck_count }}</option>{% endfor %}
+        </select>
+      </div>
+      <label class="switch"><input type="checkbox" role="switch" name="favorites" value="1" id="community-favorites"{% if is_showing_favorites %} checked{% endif %}><span class="switch__track"></span> My favorites</label>
+    </form>
+    <div id="community-results" class="stack stack--md">
+      {% partialdef community-results inline %}
+      {% if community_rows %}
+      <table class="ts-community__table">
+        <thead>
+          <tr>
+            <th scope="col">Template</th>
+            <th scope="col" class="ts-community__wide">Owner</th>
+            <th scope="col" class="table__numeric">Sessions</th>
+            <th scope="col" class="table__numeric">Favorites</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in community_rows %}
+          <tr>
+            <td>
+              <a class="ts-community__name" href="{% url 'trade_secrets:template-detail' row.template.code %}">{{ row.template.name }}</a>
+              <p class="ts-community__detail ts-community__narrow">by {{ row.template.owner.username }}</p>
+              {% include "components/step-rail.html" with steps=row.rail mini=True label="Steps" %}
+            </td>
+            <td class="ts-community__wide">{{ row.template.owner.username }}</td>
+            <td class="table__numeric">{{ row.session_count }}</td>
+            <td class="table__numeric">{% include 'trade_secrets/partials/favorite-button.html' with template=row.template favorite_count=row.favorite_count is_favorite=row.is_favorite %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% include "components/pagination.html" with page_obj=community_page hx_target="#community-results" label="Community template pages" %}
+      {% else %}
+      {% include "components/empty-state.html" with message="No templates match your filters." %}
+      {% endif %}
+      {% endpartialdef %}
+    </div>
+    {% else %}
+    {% include "components/empty-state.html" with message="No community templates yet. Set one of yours to Public to list it here." %}
+    {% endif %}
+  </section>
   {% endif %}
 </div>
 {% endblock %}

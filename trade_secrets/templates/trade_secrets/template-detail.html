@@ -9,8 +9,22 @@
 
 {% block content %}
 <a href="{% url 'trade_secrets:home' %}" class="back-link">Trade Secrets</a>
-<h1>{{ template.name }}</h1>
-<div class="subheading">{% if template.is_system %}Standard format{% elif is_shared_with_viewer %}Shared by {{ template.owner.username }}{% elif template.is_archived %}Archived template · {{ template.get_visibility_display }}{% else %}Your template · {{ template.get_visibility_display }}{% endif %}</div>
+<div class="ts-title-row">
+  <h1>{{ template.name }}</h1>
+  {% if template.is_listed and user.is_authenticated %}{% include 'trade_secrets/partials/favorite-button.html' %}{% endif %}
+</div>
+<div class="subheading">{% if template.is_system %}Standard format{% elif is_shared_with_viewer %}Shared by {{ template.owner.username }}{% if template.is_archived %} · Archived{% endif %}{% elif template.is_archived %}Archived template · {{ template.get_visibility_display }}{% else %}Your template · {{ template.get_visibility_display }}{% endif %}</div>
+{% if template.is_archived and not can_manage %}
+<div class="callout{% if latest_successor %} callout--accent{% endif %} ts-successor-notice">
+  <p class="callout__title">Archived</p>
+  {% if latest_successor %}
+  <p>{% if template.owner %}{{ template.owner.username }} replaced this template with{% else %}This template was replaced by{% endif %} <strong>{{ latest_successor.name }}</strong>.</p>
+  <a class="button button-primary" href="{% url 'trade_secrets:template-detail' latest_successor.code %}">Go to {{ latest_successor.name }}</a>
+  {% else %}
+  <p>This template is archived and can't start new sessions.</p>
+  {% endif %}
+</div>
+{% endif %}
 {% if template.description %}<p class="ts-lede">{{ template.description }}</p>{% endif %}
 
 <ol class="ts-step-list" role="list">
@@ -51,6 +65,22 @@
   {% endif %}
 </div>
 
+{% if successor_form %}
+<section class="ts-sharing surface" aria-labelledby="ts-successor-title">
+  <h2 class="ts-sharing__title" id="ts-successor-title">Replaced by</h2>
+  <form class="ts-successor__form" method="post" action="{% url 'trade_secrets:template-successor' template.code %}">
+    {% csrf_token %}
+    <label class="sr-only" for="{{ successor_form.successor.id_for_label }}">{{ successor_form.successor.label }}</label>
+    {{ successor_form.successor }}
+    <button type="submit" class="button">Save</button>
+  </form>
+  {% if latest_successor and template.is_shared and not latest_successor.is_system and not latest_successor.is_shared %}
+  <div class="note note--warning"><p>{{ latest_successor.name }} is private, so nobody else will see it here. <a href="{% url 'trade_secrets:template-detail' latest_successor.code %}#ts-sharing-title">Change its sharing</a></p></div>
+  {% endif %}
+  <p class="ts-sharing__hint">Anyone who opens this template will be pointed to its replacement.</p>
+</section>
+{% endif %}
+
 {% if can_manage %}
 <section class="ts-sharing surface" aria-labelledby="ts-sharing-title">
   <h2 class="ts-sharing__title" id="ts-sharing-title">Sharing</h2>
@@ -60,14 +90,14 @@
     <button type="submit" name="visibility" value="{{ value }}"{% if template.visibility == value %} class="is-active" aria-pressed="true"{% else %} aria-pressed="false"{% endif %}>{{ label }}</button>
     {% endfor %}
   </form>
-  {% if template.is_public %}
-  <p class="ts-sharing__hint">Anyone signed in with this link can start a session with this template.</p>
+  {% if template.is_shared %}
+  <p class="ts-sharing__hint">{% if template.is_public %}Listed in Community templates with your username. Anyone signed in can start a session.{% else %}Anyone signed in with this link can start a session. It isn't listed in Community templates.{% endif %}</p>
   <div class="ts-sharing__link">
     <input type="text" readonly value="{{ share_url }}" aria-label="Template link" data-select-on-focus>
     <button type="button" class="button" data-copy-text="{{ share_url }}">{% include "components/icon.html" with name='copy' %}<span data-copy-label>Copy link</span></button>
   </div>
   {% else %}
-  <p class="ts-sharing__hint">Only you can start sessions with this template. Make it public to share it by link.</p>
+  <p class="ts-sharing__hint">Only you can start sessions with this template. Make it unlisted to share it by link, or public to list it for everyone.</p>
   {% endif %}
   <p class="ts-sharing__hint">Changing this never affects sessions that have already started.</p>
 </section>
@@ -77,6 +107,8 @@
   This template can't be deleted because {{ session_count }} session{{ session_count|pluralize }} use{{ session_count|pluralize:"s," }} it.
   {% elif template.is_archived and tournament_count %}
   This template can't be deleted because {{ tournament_count }} tournament{{ tournament_count|pluralize }} use{{ tournament_count|pluralize:"s," }} it.
+  {% elif template.is_archived and is_used_by_box_league %}
+  This template can't be deleted because a KeyChain box league uses it.
   {% elif template.is_archived %}
   Archived templates are hidden from your list and can't start new sessions.
   {% else %}

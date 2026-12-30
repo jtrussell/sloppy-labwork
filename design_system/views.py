@@ -42,13 +42,20 @@ DEMO_STEPS = (
     {'label': 'Swap', 'icon': 'swap', 'is_blocked': True},
 )
 
+DEMO_COUNTED_STEPS = (
+    {'label': 'Submit 3', 'icon': 'deck', 'count': 3, 'count_label': '3 decks'},
+    {'label': 'Ban', 'icon': 'ban'},
+    {'label': 'Game 1', 'icon': 'play'},
+)
+
 
 def _forms_context():
     return {'demo_form': ComponentDemoForm(), 'invalid_demo_form': invalid_component_demo_form()}
 
 
 def _navigation_context():
-    return {'demo_page': Paginator(range(95), 10).page(3), 'demo_steps': DEMO_STEPS}
+    return {'demo_page': Paginator(range(95), 10).page(3), 'demo_steps': DEMO_STEPS,
+            'demo_counted_steps': DEMO_COUNTED_STEPS}
 
 
 SECTION_CONTEXT_BUILDERS = {

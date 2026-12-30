@@ -1746,6 +1746,16 @@ svg.icon.icon--lg {
   font-size: var(--text-xs);
 }
 
+.step-rail--mini .step-rail__marker--count {
+  width: 1.2rem;
+  border-color: var(--color-primary);
+  border-radius: var(--radius-sm);
+  background-color: color-mix(in srgb, var(--color-primary) var(--tint-strong), var(--color-surface));
+  color: var(--color-text);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
 
 /* =============================================================
  * Sortable list

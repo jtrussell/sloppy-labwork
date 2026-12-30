@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 
 from django.urls import reverse
-from django.utils.translation import gettext as _
+from django.utils.translation import gettext as _, ngettext
 
 from . import engine
 from .engine import Action, DeckStatus, GameType, Phase, PlayedDeckRule, Seat
@@ -180,6 +180,8 @@ class RailStep:
     is_current: bool
     is_blocked: bool
     detail: str = ''
+    count: int = 0
+    count_label: str = ''
 
 
 @dataclass
@@ -288,6 +290,10 @@ class SessionView:
         return self.session.revealed_step_count > 0
 
 
+def deck_count_label(count):
+    return ngettext('{count} deck', '{count} decks', count).format(count=count)
+
+
 def template_rail(step_specs):
     return [
         RailStep(
@@ -298,6 +304,8 @@ def template_rail(step_specs):
             is_current=False,
             is_blocked=False,
             detail=engine.wave_detail(step),
+            count=step.quantity if step.is_submit else 0,
+            count_label=deck_count_label(step.quantity) if step.is_submit else '',
         )
         for step in step_specs
     ]
@@ -307,8 +315,8 @@ def template_summary(step_specs):
     fragments = []
     for step in step_specs:
         if step.is_submit:
-            fragments.append(_('{count} decks').format(count=step.quantity))
-        elif step.is_play:
+            continue
+        if step.is_play:
             fragments.append(_('play'))
         elif step.quantity > 1:
             fragments.append(f'{str(Action(step.action).label).lower()} {step.quantity}')

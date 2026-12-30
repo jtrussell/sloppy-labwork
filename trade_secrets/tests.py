@@ -6,9 +6,10 @@ from unittest.mock import patch
 from django.apps import apps as django_apps
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import RestrictedError
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse, reverse_lazy
 
 from decks.models import Deck
@@ -17,7 +18,9 @@ from lineups.models import Lineup, LineupVersion, LineupVersionDeck
 from . import engine
 from .engine import GameType, Phase, Seat, StepSpec
 from .exports import SessionExporter
-from .models import PlayResult, PreloadedLineup, Session, SessionTemplate, StepSubmission
+from .models import (
+    PlayResult, PreloadedLineup, Session, SessionTemplate, StepSubmission, TemplateFavorite,
+)
 from .session_view import build_session_view
 
 
@@ -1391,10 +1394,32 @@ class TemplateVisibilityTests(SessionViewTestCase):
         session = Session.objects.get(host=self.bob)
         self.assertRedirects(response, self.detail_url(session))
 
-    def test_public_templates_are_not_listed_for_others(self):
-        self.template.set_visibility(SessionTemplate.Visibility.PUBLIC)
+    def test_only_public_templates_are_listed_for_others(self):
         self.client.force_login(self.bob)
-        self.assertNotContains(self.client.get(reverse('trade_secrets:home')), 'Shared Format')
+        for visibility in [SessionTemplate.Visibility.PRIVATE, SessionTemplate.Visibility.UNLISTED]:
+            self.template.set_visibility(visibility)
+            self.assertNotContains(self.client.get(reverse('trade_secrets:home')), 'Shared Format')
+        self.template.set_visibility(SessionTemplate.Visibility.PUBLIC)
+        self.assertContains(self.client.get(reverse('trade_secrets:home')), 'Shared Format')
+
+    def test_unlisted_template_can_be_used_by_link(self):
+        self.template.set_visibility(SessionTemplate.Visibility.UNLISTED)
+        self.assertIn('login', self.client.get(self.detail_url_for_template).url)
+        self.client.force_login(self.bob)
+        self.assertContains(self.client.get(self.detail_url_for_template), 'Shared by alice')
+        self.assertEqual(self.start_as(self.bob).status_code, 302)
+        self.client.force_login(self.alice)
+        self.assertContains(self.client.get(self.detail_url_for_template), "It isn't listed in Community templates.")
+
+    def test_migration_unlists_public_templates(self):
+        migration = importlib.import_module('trade_secrets.migrations.0013_unlist_public_templates')
+        private_template = self.make_template(self.alice, 'submit:3', 'play')
+        self.template.set_visibility(SessionTemplate.Visibility.PUBLIC)
+        migration.unlist_public_templates(django_apps, None)
+        self.template.refresh_from_db()
+        private_template.refresh_from_db()
+        self.assertEqual(self.template.visibility, SessionTemplate.Visibility.UNLISTED)
+        self.assertEqual(private_template.visibility, SessionTemplate.Visibility.PRIVATE)
 
     def test_anonymous_visitor_is_sent_to_log_in_for_public_templates(self):
         self.template.set_visibility(SessionTemplate.Visibility.PUBLIC)
@@ -2214,3 +2239,249 @@ class SampleSessionTests(HexadBo1Mixin, SessionViewTestCase):
         template = SessionTemplate.objects.get(owner=self.alice, name='Coin flip')
         self.assertEqual(template.step_specs[-1].action, 'sample')
         self.assertEqual(template.step_specs[-1].quantity, 1)
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class CommunityTemplateTests(SessionViewTestCase):
+    def setUp(self):
+        super().setUp()
+        self.home_url = reverse('trade_secrets:home')
+        self.client.force_login(self.carol)
+
+    def make_public_template(self, name, owner=None, deck_count=3):
+        template = self.make_template(owner or self.alice, f'submit:{deck_count}', 'play', name=name)
+        template.set_visibility(SessionTemplate.Visibility.PUBLIC)
+        return template
+
+    def listed_names(self, **query):
+        response = self.client.get(self.home_url, query)
+        return [row['template'].name for row in response.context['community_rows']]
+
+    def test_ranked_by_joined_sessions_then_favorites_then_name(self):
+        quiet = self.make_public_template('Quiet')
+        self.make_public_template('Another')
+        popular = self.make_public_template('Popular')
+        abandoned = self.make_public_template('Zealously Started')
+        for guest in [self.bob, self.carol]:
+            self.start_session(popular, self.alice, guest)
+        for _attempt in range(5):
+            self.start_session(abandoned, self.alice)
+        quiet.set_favorite(self.bob, True)
+        self.assertEqual(self.listed_names(), ['Popular', 'Quiet', 'Another', 'Zealously Started'])
+
+    def test_counts_do_not_multiply_each_other(self):
+        template = self.make_public_template('Busy')
+        for guest in [self.bob, self.carol]:
+            self.start_session(template, self.alice, guest)
+            template.set_favorite(guest, True)
+        row = self.client.get(self.home_url).context['community_rows'][0]
+        self.assertEqual((row['session_count'], row['favorite_count'], row['is_favorite']), (2, 2, True))
+
+    def test_archived_and_standard_templates_are_left_out(self):
+        self.make_public_template('Old').archive()
+        self.make_public_template('Current')
+        self.assertEqual(self.listed_names(), ['Current'])
+
+    def test_filters_by_name_owner_decks_and_favorites(self):
+        self.make_public_template('Triad Remix', self.alice, 3)
+        favorite = self.make_public_template('Duo', self.bob, 2)
+        favorite.set_favorite(self.carol, True)
+        self.assertEqual(self.listed_names(q='remix'), ['Triad Remix'])
+        self.assertEqual(self.listed_names(q='BOB'), ['Duo'])
+        self.assertEqual(self.listed_names(decks='3'), ['Triad Remix'])
+        self.assertEqual(self.listed_names(decks='1'), [])
+        self.assertEqual(self.listed_names(decks='many'), ['Duo', 'Triad Remix'])
+        self.assertEqual(self.listed_names(favorites='1'), ['Duo'])
+        self.assertEqual(self.listed_names(favorites='1', decks='3'), [])
+
+    def test_deck_filter_offers_only_deck_counts_in_use(self):
+        self.make_public_template('Three', deck_count=3)
+        self.make_public_template('Also Three', deck_count=3)
+        self.make_public_template('Five', deck_count=5)
+        self.make_template(self.alice, 'submit:6', 'play')
+        response = self.client.get(self.home_url)
+        self.assertEqual(list(response.context['community_deck_counts']), [3, 5])
+
+    def test_pages_keep_filters(self):
+        for number in range(21):
+            self.make_public_template(f'Format {number:02}')
+        self.assertEqual(len(self.listed_names()), 20)
+        self.assertEqual(self.listed_names(page='2'), ['Format 20'])
+        self.assertContains(self.client.get(self.home_url, {'q': 'format'}), '?page=2&amp;q=format')
+
+    def test_query_count_does_not_grow_with_rows(self):
+        self.make_public_template('First')
+        with CaptureQueriesContext(connection) as single_row:
+            self.client.get(self.home_url)
+        for number in range(5):
+            self.make_public_template(f'Format {number}', self.bob)
+        with self.assertNumQueries(len(single_row)):
+            self.client.get(self.home_url)
+
+    def test_htmx_request_returns_only_results(self):
+        self.make_public_template('Duo')
+        response = self.client.get(self.home_url, HTTP_HX_REQUEST='true')
+        self.assertContains(response, 'Duo')
+        self.assertNotContains(response, 'Start a session')
+        self.assertIn('HX-Request', response['Vary'])
+        response = self.client.get(
+            self.home_url, HTTP_HX_REQUEST='true', HTTP_HX_HISTORY_RESTORE_REQUEST='true')
+        self.assertContains(response, 'Start a session')
+
+    def test_empty_and_unmatched_states(self):
+        self.assertContains(self.client.get(self.home_url), 'No community templates yet.')
+        self.make_public_template('Duo')
+        self.assertContains(self.client.get(self.home_url, {'q': 'zzz'}), 'No templates match your filters.')
+
+    def test_signed_out_visitors_do_not_see_community_templates(self):
+        self.make_public_template('Duo')
+        self.client.logout()
+        for headers in [{}, {'HTTP_HX_REQUEST': 'true'}]:
+            self.assertNotContains(self.client.get(self.home_url, **headers), 'Duo')
+
+    def test_deck_count_leads_the_steps(self):
+        self.make_public_template('Duo', deck_count=2)
+        response = self.client.get(self.home_url)
+        self.assertContains(response, 'step-rail__marker--count" aria-hidden="true">2</span>')
+        self.assertContains(response, 'title="2 decks"')
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class TemplateFavoriteTests(SessionViewTestCase):
+    def setUp(self):
+        super().setUp()
+        self.template = self.make_template(self.alice, 'submit:3', 'play', name='Shared Format')
+        self.template.set_visibility(SessionTemplate.Visibility.PUBLIC)
+        self.favorite_url = reverse('trade_secrets:template-favorite', args=[self.template.code])
+        self.client.force_login(self.bob)
+
+    def test_favoriting_is_idempotent_and_reversible(self):
+        for _attempt in range(2):
+            response = self.htmx_post(self.favorite_url, {'is_favorite': 'true'})
+            self.assertContains(response, 'aria-pressed="true"')
+            self.assertEqual(TemplateFavorite.objects.count(), 1)
+        response = self.htmx_post(self.favorite_url, {'is_favorite': 'false'})
+        self.assertContains(response, 'aria-pressed="false"')
+        self.assertEqual(TemplateFavorite.objects.count(), 0)
+
+    def test_plain_post_returns_to_the_template(self):
+        response = self.client.post(self.favorite_url, {'is_favorite': 'true'})
+        self.assertRedirects(response, reverse('trade_secrets:template-detail', args=[self.template.code]))
+
+    def test_only_listed_templates_can_be_favorited(self):
+        self.template.set_visibility(SessionTemplate.Visibility.UNLISTED)
+        self.assertEqual(self.htmx_post(self.favorite_url, {'is_favorite': 'true'}).status_code, 403)
+        self.template.set_visibility(SessionTemplate.Visibility.PRIVATE)
+        self.assertEqual(self.htmx_post(self.favorite_url, {'is_favorite': 'true'}).status_code, 404)
+        self.assertFalse(TemplateFavorite.objects.exists())
+
+    def test_favorite_can_be_removed_after_archiving(self):
+        self.template.set_favorite(self.bob, True)
+        self.template.archive()
+        self.htmx_post(self.favorite_url, {'is_favorite': 'false'})
+        self.assertFalse(TemplateFavorite.objects.exists())
+
+    def test_signed_out_visitor_is_sent_to_log_in(self):
+        self.client.logout()
+        self.assertIn('login', self.client.post(self.favorite_url, {'is_favorite': 'true'}).url)
+
+
+@override_settings(STORAGES=SIMPLE_STORAGES, PASSWORD_HASHERS=FAST_PASSWORD_HASHERS)
+class TemplateSuccessorTests(SessionViewTestCase):
+    def setUp(self):
+        super().setUp()
+        self.old = self.make_shared_template('Old Format')
+        self.new = self.make_shared_template('New Format')
+        self.old.archive()
+
+    def make_shared_template(self, name, owner=None):
+        template = self.make_template(owner or self.alice, 'submit:3', 'play', name=name)
+        template.set_visibility(SessionTemplate.Visibility.UNLISTED)
+        return template
+
+    def template_url(self, template):
+        return reverse('trade_secrets:template-detail', args=[template.code])
+
+    def choose_successor(self, template, successor):
+        return self.client.post(
+            reverse('trade_secrets:template-successor', args=[template.code]),
+            {'successor': successor.pk if successor else ''})
+
+    def test_owner_sets_and_clears_successor(self):
+        self.client.force_login(self.alice)
+        self.assertRedirects(self.choose_successor(self.old, self.new), self.template_url(self.old))
+        self.old.refresh_from_db()
+        self.assertEqual(self.old.successor, self.new)
+        self.choose_successor(self.old, None)
+        self.old.refresh_from_db()
+        self.assertIsNone(self.old.successor)
+
+    def test_standard_template_can_be_successor(self):
+        self.client.force_login(self.alice)
+        self.choose_successor(self.old, self.system_template('triad'))
+        self.old.refresh_from_db()
+        self.assertEqual(self.old.successor.system_key, 'triad')
+
+    def test_unusable_templates_are_rejected(self):
+        archived = self.make_shared_template('Also Old')
+        archived.archive()
+        self.client.force_login(self.alice)
+        for successor in [self.old, archived, self.make_shared_template('Theirs', self.bob)]:
+            self.choose_successor(self.old, successor)
+            self.old.refresh_from_db()
+            self.assertIsNone(self.old.successor)
+            with self.assertRaises(ValidationError):
+                self.old.set_successor(successor)
+
+    def test_only_owner_can_choose_and_only_for_archived_templates(self):
+        self.client.force_login(self.bob)
+        self.assertEqual(self.choose_successor(self.old, self.new).status_code, 403)
+        self.client.force_login(self.alice)
+        self.assertEqual(self.choose_successor(self.new, self.system_template('triad')).status_code, 403)
+        with self.assertRaises(ValidationError):
+            self.new.set_successor(self.system_template('triad'))
+
+    def test_visitor_is_pointed_to_the_successor(self):
+        self.old.set_successor(self.new)
+        self.client.force_login(self.bob)
+        response = self.client.get(self.template_url(self.old))
+        self.assertContains(response, 'alice replaced this template with')
+        self.assertContains(response, self.template_url(self.new))
+        self.assertNotContains(response, 'ts-successor__form')
+
+    def test_visitor_skips_to_the_end_of_a_chain(self):
+        newest = self.make_shared_template('Newest Format')
+        self.old.set_successor(self.new)
+        self.new.archive()
+        self.assertIsNone(self.old.latest_successor_for(self.bob))
+        self.new.set_successor(newest)
+        self.assertEqual(self.old.latest_successor_for(self.bob), newest)
+
+    def test_private_successor_is_hidden_from_visitors_and_flagged_to_owner(self):
+        self.old.set_successor(self.new)
+        self.new.set_visibility(SessionTemplate.Visibility.PRIVATE)
+        self.client.force_login(self.bob)
+        response = self.client.get(self.template_url(self.old))
+        self.assertNotContains(response, 'New Format')
+        self.assertContains(response, "This template is archived and can't start new sessions.")
+        self.client.force_login(self.alice)
+        self.assertContains(self.client.get(self.template_url(self.old)), 'New Format is private')
+
+    def test_unarchiving_clears_the_successor(self):
+        self.old.set_successor(self.new)
+        self.old.unarchive()
+        self.old.refresh_from_db()
+        self.assertIsNone(self.old.successor)
+
+    def test_loops_made_outside_the_site_do_not_hang(self):
+        self.new.archive()
+        SessionTemplate.objects.filter(pk=self.old.pk).update(successor=self.new)
+        SessionTemplate.objects.filter(pk=self.new.pk).update(successor=self.old)
+        self.old.refresh_from_db()
+        self.assertIsNone(self.old.latest_successor())
+
+    def test_deleting_the_successor_leaves_the_template(self):
+        self.old.set_successor(self.new)
+        self.new.delete()
+        self.old.refresh_from_db()
+        self.assertIsNone(self.old.successor)

@@ -2,11 +2,14 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import redirect_to_login
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.paginator import Paginator
+from django.db.models import Q
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
+from django.views.decorators.vary import vary_on_headers
 from django_htmx.http import reswap, retarget
 
 from lineups.models import Lineup, LineupVersion
@@ -16,13 +19,15 @@ from .deck_sources import (
     SOURCE_LINKS, build_deck_source_form, get_deck_source_errors, own_lineups, versions_with_deck_counts,
 )
 from .forms import (
-    DeckLinksForm, PickForm, PlayResultForm, TemplateDetailsForm,
+    DeckLinksForm, PickForm, PlayResultForm, TemplateDetailsForm, TemplateSuccessorForm,
     apply_builder_action, default_builder_steps, parse_builder_steps,
 )
 from .models import Session, SessionTemplate
 from .session_view import ACTION_ICONS, ActionState, build_session_view, template_rail, template_summary
 
 SESSION_PAGE = 'trade_secrets/session-detail.html'
+HOME_PAGE = 'trade_secrets/home.html'
+COMMUNITY_TEMPLATES_PER_PAGE = 20
 
 
 def redirect_to(request, url):
@@ -49,16 +54,64 @@ def template_card(template):
     }
 
 
+def filtered_community_templates(request):
+    templates = SessionTemplate.community_ranked_for(request.user).select_related('owner').prefetch_related('steps')
+    search_query = request.GET.get('q', '').strip()
+    if search_query:
+        templates = templates.filter(Q(name__icontains=search_query) | Q(owner__username__icontains=search_query))
+    deck_count = parse_integer(request.GET.get('decks'))
+    if deck_count:
+        templates = templates.filter(steps__action=engine.Action.SUBMIT, steps__quantity=deck_count)
+    if request.GET.get('favorites'):
+        templates = templates.filter(is_favorite=True)
+    return templates
+
+
+def community_context(request):
+    page = Paginator(filtered_community_templates(request), COMMUNITY_TEMPLATES_PER_PAGE).get_page(
+        request.GET.get('page'))
+    return {
+        'community_page': page,
+        'community_rows': [
+            {
+                'template': template,
+                'rail': template_rail(template.step_specs),
+                'session_count': template.joined_session_count,
+                'favorite_count': template.favorite_count,
+                'is_favorite': template.is_favorite,
+            }
+            for template in page
+        ],
+    }
+
+
+def is_partial_request(request):
+    return request.htmx and not request.htmx.history_restore_request
+
+
+@vary_on_headers('HX-Request')
 def home(request):
+    if request.user.is_authenticated and is_partial_request(request):
+        return render(request, f'{HOME_PAGE}#community-results', community_context(request))
     templates = SessionTemplate.usable_by(request.user).prefetch_related('steps')
     archived_templates = (
         SessionTemplate.objects.filter(owner=request.user, archived_on__isnull=False)
         if request.user.is_authenticated else SessionTemplate.objects.none())
-    return render(request, 'trade_secrets/home.html', {
+    context = {
         'system_templates': [template_card(template) for template in templates if template.is_system],
         'own_templates': [template_card(template) for template in templates if not template.is_system],
         'archived_templates': archived_templates,
-    })
+    }
+    if request.user.is_authenticated:
+        context |= community_context(request)
+        context |= {
+            'has_community_templates': SessionTemplate.listed_in_community().exists(),
+            'community_deck_counts': SessionTemplate.community_deck_counts(),
+            'search_query': request.GET.get('q', ''),
+            'selected_deck_count': parse_integer(request.GET.get('decks')),
+            'is_showing_favorites': bool(request.GET.get('favorites')),
+        }
+    return render(request, HOME_PAGE, context)
 
 
 def step_detail(step):
@@ -148,20 +201,64 @@ def get_viewable_template(request, template_code):
     return template
 
 
+def favorite_context(request, template):
+    return {
+        'favorite_count': template.favorites.count(),
+        'is_favorite': request.user.is_authenticated and template.favorites.filter(user=request.user).exists(),
+    }
+
+
+@login_required
+@require_POST
+def template_favorite(request, template_code):
+    template = get_viewable_template(request, template_code)
+    is_favorite = request.POST.get('is_favorite') == 'true'
+    if is_favorite and not template.is_listed:
+        raise PermissionDenied
+    template.set_favorite(request.user, is_favorite)
+    if request.htmx:
+        return render(request, 'trade_secrets/partials/favorite-button.html', {
+            'template': template, **favorite_context(request, template)})
+    return redirect(reverse('trade_secrets:template-detail', args=[template.code]))
+
+
+@login_required
+@require_POST
+def template_successor(request, template_code):
+    template = get_viewable_template(request, template_code)
+    if not template.can_manage(request.user) or not template.is_archived:
+        raise PermissionDenied
+    form = TemplateSuccessorForm(template, request.POST)
+    if form.is_valid():
+        successor = form.cleaned_data['successor']
+        template.set_successor(successor)
+        if successor:
+            messages.success(request, f'"{template.name}" now points to "{successor.name}".')
+        else:
+            messages.success(request, f'"{template.name}" no longer points to a replacement.')
+    else:
+        messages.error(request, ' '.join(form.errors['successor']))
+    return redirect(reverse('trade_secrets:template-detail', args=[template.code]))
+
+
 def template_detail(request, template_code):
     template = get_object_or_404(SessionTemplate, code=template_code)
     if not template.can_view(request.user):
-        if template.is_public and not request.user.is_authenticated:
+        if template.is_shared and not request.user.is_authenticated:
             return redirect_to_login(request.get_full_path())
         raise Http404
     rail = template_rail(template.step_specs)
+    can_manage = template.can_manage(request.user)
     return render(request, 'trade_secrets/template-detail.html', {
         'template': template,
         'rows': [
             {'number': rail_step.number, 'icon': rail_step.icon, 'label': rail_step.label, 'detail': step_detail(step)}
             for rail_step, step in zip(rail, template.step_specs)
         ],
-        'can_manage': template.can_manage(request.user),
+        'can_manage': can_manage,
+        'latest_successor': template.latest_successor_for(request.user),
+        'successor_form': TemplateSuccessorForm(template) if can_manage and template.is_archived else None,
+        **favorite_context(request, template),
         'is_shared_with_viewer': not template.is_system and not template.is_owned_by(request.user),
         'share_url': request.build_absolute_uri(reverse('trade_secrets:template-detail', args=[template.code])),
         'can_delete': template.can_delete(request.user),
@@ -169,6 +266,7 @@ def template_detail(request, template_code):
         'visibility_choices': SessionTemplate.Visibility.choices,
         'session_count': template.sessions.count(),
         'tournament_count': template.tournaments.count(),
+        'is_used_by_box_league': template.is_used_by_box_league(),
     })
 
 

@@ -1,0 +1,7 @@
+<form class="ts-favorite-form" method="post" action="{% url 'trade_secrets:template-favorite' template.code %}"
+      hx-post="{% url 'trade_secrets:template-favorite' template.code %}" hx-swap="outerHTML" hx-sync="this:drop">
+  {% csrf_token %}
+  <input type="hidden" name="is_favorite" value="{{ is_favorite|yesno:'false,true' }}">
+  <button type="submit" class="ts-favorite" id="ts-favorite-{{ template.code }}" aria-pressed="{{ is_favorite|yesno:'true,false' }}"
+          aria-label="Favorite {{ template.name }}, {{ favorite_count }} favorite{{ favorite_count|pluralize }}">{% if is_favorite %}{% include "components/icon.html" with name='star-filled' %}{% else %}{% include "components/icon.html" with name='star' %}{% endif %}<span>{{ favorite_count }}</span></button>
+</form>
