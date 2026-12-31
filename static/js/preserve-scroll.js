@@ -31,17 +31,14 @@
       !clickEvent.metaKey && !clickEvent.ctrlKey && !clickEvent.shiftKey && !clickEvent.altKey
   }
 
-  function rememberWhenInsidePreservingForm(event) {
-    if (event.target.closest('form[data-preserve-scroll]')) rememberScrollPosition()
-  }
-
   document.addEventListener('click', function (event) {
     const preservingLink = event.target.closest('a[data-preserve-scroll]')
     if (preservingLink && opensInThisTab(event)) rememberScrollPosition()
   })
 
-  document.addEventListener('change', rememberWhenInsidePreservingForm, true)
-  document.addEventListener('submit', rememberWhenInsidePreservingForm, true)
+  document.addEventListener('submit', function (event) {
+    if (event.target.matches('form[data-preserve-scroll]')) rememberScrollPosition()
+  }, true)
 
   restoreScrollPosition()
 })()

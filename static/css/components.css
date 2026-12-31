@@ -174,7 +174,7 @@ form .helptext {
 .verification_nonce_display {
   text-align: center;
   border: 3px dashed var(--color-primary);
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
   margin: var(--space-6) 0;
   font-size: 3.75rem;
   font-family: Arial, Helvetica, sans-serif;
@@ -1157,10 +1157,9 @@ fieldset.field {
   display: grid;
   gap: var(--space-2);
   padding: var(--space-5);
-  border: 1px solid var(--color-border);
-  border-left: 3px solid var(--tone, var(--color-border-strong));
+  border: 1px solid color-mix(in srgb, var(--tone, var(--color-border)) 45%, var(--color-border));
   border-radius: var(--radius-sm);
-  background-color: var(--color-surface);
+  background-color: color-mix(in srgb, var(--tone, transparent) calc(var(--tint-subtle) / 2), var(--color-surface));
 }
 
 .callout > * {

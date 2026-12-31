@@ -284,7 +284,6 @@ textarea.ghostform-choices-input {
 
 .form-picker__preview-body {
   padding: var(--space-3) var(--space-4);
-  border-left: 2px solid var(--color-border-strong);
 }
 
 .form-picker__question-list {

@@ -82,6 +82,7 @@
   <h2>Alignment</h2>
   <ol class="ds-rules">
     <li>Buttons and text inputs share <code>--control-height</code>, so a button placed beside an input lines up without adjustment.</li>
+    <li>Give a button that needs a full touch target on phones a <code>min-height</code> of <code>--control-height-touch</code>. It drops to <code>--control-height</code> from 550px.</li>
     <li>Interactive targets on touch layouts are at least <code>--tap-target</code> square.</li>
     <li>Align to the content edge of the container; avoid one-off horizontal offsets.</li>
     <li>Within a row, align items to the center unless they're text of different sizes, which align to the baseline.</li>

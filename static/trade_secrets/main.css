@@ -79,7 +79,7 @@
 
 .ts-template-card {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-2) var(--space-4);
   padding: var(--space-5);
@@ -103,11 +103,11 @@
 }
 
 .ts-template-card .step-rail {
-  grid-column: 1;
+  grid-column: 1 / -1;
 }
 
 .ts-template-card__summary {
-  grid-column: 1;
+  grid-column: 1 / -1;
   margin: 0;
   color: var(--color-text-muted);
   font-size: var(--text-sm);
@@ -116,14 +116,13 @@
 .ts-template-card form,
 .ts-template-card > .button {
   grid-column: 2;
-  grid-row: 1 / span 3;
+  grid-row: 1;
   margin: 0;
 }
 
 .ts-template-card__start {
-  min-height: 44px;
+  min-height: var(--control-height-touch);
   margin: 0;
-  padding: 0 var(--space-6);
 }
 
 .ts-archived {
@@ -199,7 +198,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
-  min-height: 44px;
+  min-height: var(--control-height-touch);
   margin: 0;
 }
 
@@ -248,7 +247,7 @@
 
 .ts-presence__seat.is-locked {
   border-color: var(--color-primary);
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
 }
 
 .ts-presence__seat.is-idle {
@@ -523,14 +522,6 @@
   opacity: 0.55;
 }
 
-.ts-deck--safed {
-  box-shadow: inset 3px 0 0 var(--color-success);
-}
-
-.ts-deck--stolen {
-  box-shadow: inset 3px 0 0 var(--color-highlight);
-}
-
 .ts-deck--facedown {
   grid-template-columns: 1.5rem minmax(0, 1fr);
   align-items: center;
@@ -586,7 +577,7 @@
 
 .ts-deck--selectable.is-locked.is-selected .ts-deck__pick-hint::before {
   content: 'Locked in';
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
 }
 
 .ts-pick-form:has(.is-locked) .ts-deck--selectable:not(.is-selected) {
@@ -913,7 +904,7 @@
 
 .ts-invite__format {
   margin: 0 0 var(--space-3);
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
   font-size: var(--text-3xl);
   font-weight: var(--weight-black);
   line-height: var(--leading-tight);
@@ -1031,7 +1022,7 @@
 }
 
 .ts-copy--primary .button {
-  min-height: 44px;
+  min-height: var(--control-height-touch);
 }
 
 .ts-copy__text {
@@ -1290,7 +1281,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: var(--tap-target);
+  min-height: var(--control-height-touch);
   margin: 0;
 }
 
@@ -1314,7 +1305,6 @@
 
 .ts-builder-step.is-invalid {
   border-color: var(--color-danger);
-  box-shadow: inset 3px 0 0 var(--color-danger);
 }
 
 .ts-builder-step__header {
@@ -1406,7 +1396,7 @@
 }
 
 .ts-builder__add .button {
-  min-height: 44px;
+  min-height: var(--control-height-touch);
   margin: 0;
   padding: 0 var(--space-4);
 }
@@ -1419,7 +1409,7 @@
 }
 
 .ts-builder__save .button {
-  min-height: 44px;
+  min-height: var(--control-height-touch);
   margin: 0;
 }
 
@@ -1432,20 +1422,6 @@
 @media (min-width: 750px) {
   .ts-template-list {
     grid-template-columns: 1fr 1fr;
-  }
-
-  .ts-template-card {
-    grid-template-columns: 1fr;
-  }
-
-  .ts-template-card form,
-  .ts-template-card > .button {
-    grid-column: 1;
-    grid-row: auto;
-  }
-
-  .ts-template-card__start {
-    width: 100%;
   }
 }
 
@@ -1674,7 +1650,7 @@
 .ts-successor__form select,
 .ts-successor__form .button {
   width: 100%;
-  min-height: var(--tap-target);
+  min-height: var(--control-height-touch);
   margin: 0;
 }
 

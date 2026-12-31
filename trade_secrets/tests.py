@@ -1439,6 +1439,7 @@ class TemplateVisibilityTests(SessionViewTestCase):
         self.assertTrue(self.template.is_public)
         response = self.client.get(self.detail_url_for_template)
         self.assertContains(response, 'Copy link')
+        self.assertContains(response, 'class="segmented" data-preserve-scroll')
         self.assertContains(response, f'http://testserver{self.detail_url_for_template}')
         self.client.post(self.visibility_url, {'visibility': 'private'})
         self.template.refresh_from_db()

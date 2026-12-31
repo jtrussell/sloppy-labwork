@@ -165,6 +165,24 @@ class StylesheetConventionTests(SimpleTestCase):
         r'--color-(?:bg-secondary|nav-links|text-normal|text-active|lines|lines-active|primary-active'
         r'|text-success|text-danger|button-text|button-text-hover|button-primary-text|danger-active)\b')
 
+    RULE = re.compile(r'([^{}]+)\{([^{}]*)\}')
+    SIDE_BORDER = re.compile(r'border-(?:left|right|inline-start|inline-end)(?:-color)?\s*:\s*([^;]+)')
+    SIDE_INSET_SHADOW = re.compile(r'box-shadow\s*:[^;]*\binset\s+-?[1-9][\d.]*(?:px|rem|em)\s+0(?:px)?\s')
+    PLAIN_BORDER = re.compile(
+        r'^(?:0|none|transparent)$|\btransparent\b|^(?:1px solid )?var\(--color-(?:border|bg|surface)[\w-]*\)$')
+    TABLE_ROW_OR_CELL = re.compile(r'(?:^|[\s>])(?:tr|td|th)\b')
+    STRIPED_ROWS_AND_CELLS = frozenset()
+
+    def striped_containers(self, css):
+        for selector, declarations in self.RULE.findall(self.COMMENT.sub('', css)):
+            selector = selector.strip()
+            if self.TABLE_ROW_OR_CELL.search(selector) or selector in self.STRIPED_ROWS_AND_CELLS:
+                continue
+            has_colored_side = any(
+                not self.PLAIN_BORDER.search(value.strip()) for value in self.SIDE_BORDER.findall(declarations))
+            if has_colored_side or self.SIDE_INSET_SHADOW.search(declarations):
+                yield selector
+
     def sloppy_labwork_stylesheets(self):
         for path in sorted(Path(settings.BASE_DIR).rglob('*.css')):
             relative_parts = path.relative_to(settings.BASE_DIR).parts
@@ -189,3 +207,26 @@ class StylesheetConventionTests(SimpleTestCase):
         for path in self.sloppy_labwork_stylesheets():
             aliases = [value.strip() for value in self.declaration_values(path) if self.LEGACY_ALIAS.search(value)]
             self.assertEqual(aliases, [], f'{path.name} uses legacy color aliases')
+
+    def test_containers_have_no_colored_stripe_on_one_edge(self):
+        for path in self.sloppy_labwork_stylesheets():
+            striped = list(self.striped_containers(path.read_text(encoding='utf-8')))
+            self.assertEqual(striped, [], f'{path.name} accents a container with a stripe on one edge')
+
+    def test_stripes_are_told_apart_from_dividers_and_table_rows(self):
+        striped = [
+            '.card { border-left: 3px solid var(--color-danger); }',
+            '.card { border-inline-start-color: var(--color-accent); }',
+            '.card { box-shadow: inset 3px 0 0 var(--color-success); }',
+            '@media (min-width: 550px) { .card { border-right: 2px solid currentColor; } }',
+        ]
+        allowed = [
+            '.drawer { border-left: 1px solid var(--color-border); }',
+            '.group button { border-left: none; }',
+            '.card { box-shadow: inset 0 0 0 1px var(--color-danger); }',
+            '.table tr.is-mine > td:first-child { box-shadow: inset 3px 0 0 var(--color-primary); }',
+        ]
+        for css in striped:
+            self.assertTrue(list(self.striped_containers(css)), css)
+        for css in allowed:
+            self.assertFalse(list(self.striped_containers(css)), css)

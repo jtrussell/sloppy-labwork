@@ -107,6 +107,12 @@ selector stacking.
     being a true navigation: filters, toggles, sort controls and switching
     between tabs of the same view. The user should stay where they were.
     Add `data-preserve-scroll` to the link or form.
+12. Don't accent a card, callout or other container with a colored stripe on
+    one edge. Show state with a badge or icon first. If the whole element needs
+    emphasis, use a full border, a light tint, or both. A stripe is acceptable
+    for marking a single row or cell in a table or grid, but prefer a
+    reasonable alternative. A `design_system` test enforces this; add a
+    deliberate grid row or cell to its `STRIPED_ROWS_AND_CELLS`.
 
 ### Includes
 

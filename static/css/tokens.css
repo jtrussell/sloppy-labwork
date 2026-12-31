@@ -31,8 +31,9 @@
   --color-text-subtle: #6b667a;
   --color-border: #2e2839;
   --color-border-strong: #564c66;
-  --color-primary: #8b5cf6;
-  --color-primary-hover: #a78bfa;
+  --color-primary: #8655f5;
+  --color-primary-hover: #7443e0;
+  --color-primary-text: #a78bfa;
   --color-accent: #22d3ee;
   --color-accent-hover: #67e8f9;
   --color-highlight: #f0abfc;
@@ -114,11 +115,12 @@
   --weight-black: 800;
 
   /* --- Controls --- */
-  --control-height: 38px;
-  --control-height-sm: 24px;
-  --control-padding-x: 30px;
-  --control-padding-x-sm: 16px;
+  --control-height: 34px;
+  --control-height-sm: 26px;
+  --control-padding-x: 16px;
+  --control-padding-x-sm: 10px;
   --tap-target: 44px;
+  --control-height-touch: var(--tap-target);
   --focus-offset: 2px;
 
   /* --- Transitions --- */
@@ -155,6 +157,7 @@
     --text-h3: 1.5rem;
     --text-h4: 1.1875rem;
     --text-h5: 1rem;
+    --control-height-touch: var(--control-height);
   }
 }
 
@@ -173,6 +176,7 @@
   --color-border-strong: #b8aec5;
   --color-primary: #7547d1;
   --color-primary-hover: #5e2db8;
+  --color-primary-text: #5e2db8;
   --color-accent: #0891b2;
   --color-accent-hover: #0e7490;
   --color-highlight: #c026d3;
@@ -211,6 +215,7 @@
   --color-border-strong: #aaaaaa;
   --color-primary: #c4a3ff;
   --color-primary-hover: #d9beff;
+  --color-primary-text: #d9beff;
   --color-accent: #5eead4;
   --color-accent-hover: #99f6e4;
   --color-highlight: #f5d0fe;
@@ -249,6 +254,7 @@
   --color-border-strong: #666666;
   --color-primary: #5e2db8;
   --color-primary-hover: #4a1f99;
+  --color-primary-text: #4a1f99;
   --color-accent: #0e7490;
   --color-accent-hover: #155e75;
   --color-highlight: #86198f;

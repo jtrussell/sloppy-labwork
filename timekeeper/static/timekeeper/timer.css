@@ -110,7 +110,7 @@
 .timer__control:hover,
 .timer__control:focus {
     border: 0;
-    color: var(--color-primary-hover);
+    color: var(--color-primary-text);
     text-decoration: underline;
 }
 

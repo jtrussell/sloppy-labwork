@@ -68,7 +68,7 @@
 {% if successor_form %}
 <section class="ts-sharing surface" aria-labelledby="ts-successor-title">
   <h2 class="ts-sharing__title" id="ts-successor-title">Replaced by</h2>
-  <form class="ts-successor__form" method="post" action="{% url 'trade_secrets:template-successor' template.code %}">
+  <form class="ts-successor__form" data-preserve-scroll method="post" action="{% url 'trade_secrets:template-successor' template.code %}">
     {% csrf_token %}
     <label class="sr-only" for="{{ successor_form.successor.id_for_label }}">{{ successor_form.successor.label }}</label>
     {{ successor_form.successor }}
@@ -84,7 +84,7 @@
 {% if can_manage %}
 <section class="ts-sharing surface" aria-labelledby="ts-sharing-title">
   <h2 class="ts-sharing__title" id="ts-sharing-title">Sharing</h2>
-  <form method="post" action="{% url 'trade_secrets:template-visibility' template.code %}" class="segmented">
+  <form method="post" action="{% url 'trade_secrets:template-visibility' template.code %}" class="segmented" data-preserve-scroll>
     {% csrf_token %}
     {% for value, label in visibility_choices %}
     <button type="submit" name="visibility" value="{{ value }}"{% if template.visibility == value %} class="is-active" aria-pressed="true"{% else %} aria-pressed="false"{% endif %}>{{ label }}</button>

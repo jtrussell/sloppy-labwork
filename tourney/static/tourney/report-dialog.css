@@ -166,7 +166,7 @@ html:has(.report-dialog:modal) {
 }
 
 .report-player__pick:hover .report-player__name {
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
 }
 
 .report-player__winner {
@@ -174,13 +174,13 @@ html:has(.report-dialog:modal) {
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
   visibility: hidden;
 }
 
 .report-player:has(.report-player__radio:checked) .report-player__name,
 .report-player:has(.report-player__radio:checked) .report-player__winner {
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
   visibility: visible;
 }
 
@@ -212,7 +212,7 @@ html:has(.report-dialog:modal) {
 
 .report-outcome__tie:has(.report-player__radio:checked) {
   background-color: color-mix(in srgb, var(--color-primary) var(--tint-subtle), transparent);
-  color: var(--color-primary-hover);
+  color: var(--color-primary-text);
 }
 
 .report-outcome__tie:has(.report-player__radio:focus-visible) {
