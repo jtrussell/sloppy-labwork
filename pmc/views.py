@@ -23,7 +23,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.translation import gettext_lazy as _
 from django.utils.html import format_html, strip_tags
-from django.utils.text import Truncator
+from django.utils.text import Truncator, slugify
 from html import unescape
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
@@ -67,6 +67,7 @@ from .models import Venue, PlaygroupVenue, PlaygroupType, EventFormat, Playgroup
 from .models import exclude_upcoming_event_results
 from .models import filter_upcoming_events, get_activity_level
 from .models import Ladder, LadderChallenge, LadderRuleViolation
+from .ladder_exports import write_ladder_results_csv
 from .models import Feature
 from .models import Box, BoxLeague, BoxLeagueSession, BoxLeagueRuleViolation, BoxMatch
 from .models import BoxLineup, BoxLineupMissing
@@ -566,6 +567,20 @@ def playgroup_ladder_results(request, slug, ladder_id):
         'ladder': ladder,
         'page_obj': paginator.get_page(request.GET.get('page')),
     })
+
+
+@login_required
+@requires_pg_feature(Feature.Keys.LADDERS)
+@is_pg_staff
+def export_playgroup_ladder_results(request, slug, ladder_id):
+    ladder = get_ladder_or_404(slug, ladder_id)
+    filename = f'{slugify(ladder.name) or "ladder"}-results.csv'
+    response = HttpResponse(
+        content_type='text/csv',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
+    write_ladder_results_csv(ladder, response)
+    return response
 
 
 @login_required
