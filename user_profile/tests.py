@@ -21,7 +21,9 @@ from pmc.models import (
     UserBadge, UserTrophy,
 )
 from tourney.models import Player, Tournament, TournamentAdmin
-from trade_secrets.models import Session as TradeSecretsSession, SessionTemplate
+from trade_secrets.models import (
+    Session as TradeSecretsSession, SessionTemplate, TemplateFavorite,
+)
 from user_profile import account_removal
 from user_profile.management.commands import merge_users
 from .forms import EditUsernameForm
@@ -392,6 +394,19 @@ class MergeUsersCommandTests(TestCase):
             set(TournamentAdmin.objects.values_list('tournament__name', 'user_id')),
             {('Co-admin', self.primary.pk), ('Other', self.primary.pk)})
 
+    def test_moves_template_favorites_without_duplicating_shared_ones(self):
+        shared_template = SessionTemplate.objects.create(
+            name='Shared', code='SHARED', owner=self.primary)
+        secondary_template = SessionTemplate.objects.create(
+            name='Secondary Only', code='SECONDARY', owner=self.primary)
+        TemplateFavorite.objects.create(user=self.primary, template=shared_template)
+        TemplateFavorite.objects.create(user=self.secondary, template=shared_template)
+        TemplateFavorite.objects.create(user=self.secondary, template=secondary_template)
+        self.run_command('--apply')
+        self.assertEqual(
+            sorted(TemplateFavorite.objects.values_list('template__name', 'user_id')),
+            [('Secondary Only', self.primary.pk), ('Shared', self.primary.pk)])
+
     def test_aborts_when_both_users_have_a_result_in_the_same_event(self):
         event = self.create_event()
         EventResult.objects.create(user=self.primary, event=event)
@@ -492,11 +507,14 @@ class AccountRemovalTests(TestCase):
         SocialToken.objects.create(app=social_app, account=social_account, token='token')
         TournamentAdmin.objects.create(
             user=self.user, tournament=Tournament.objects.create(name='Cup'))
+        TemplateFavorite.objects.create(
+            user=self.user, template=SessionTemplate.objects.get(system_key='triad'))
         account_removal.remove_user_account(self.user)
         self.assertFalse(EmailAddress.objects.filter(user=self.user).exists())
         self.assertFalse(SocialAccount.objects.filter(user=self.user).exists())
         self.assertFalse(SocialToken.objects.exists())
         self.assertFalse(TournamentAdmin.objects.filter(user=self.user).exists())
+        self.assertFalse(TemplateFavorite.objects.filter(user=self.user).exists())
 
     def test_replaces_profiles_with_blank_ones(self):
         self.user.profile.tco_handle = 'leaver-tco'

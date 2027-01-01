@@ -39,6 +39,7 @@ MERGED_RELATIONS = {
     ('pmc.UserTrophy', 'user'),
     ('tourney.TournamentAdmin', 'user'),
     ('transporter_platform.PodPlayer', 'user'),
+    ('trade_secrets.TemplateFavorite', 'user'),
 }
 
 DISCARDED_RELATIONS = {
@@ -182,6 +183,15 @@ def merge_pod_player(primary, secondary):
         PodPlayer.objects.filter(user=secondary).update(user=primary)
 
 
+def merge_trade_secrets_favorites(primary, secondary):
+    TemplateFavorite = apps.get_model('trade_secrets.TemplateFavorite')
+    primary_favorite_template_ids = TemplateFavorite.objects.filter(
+        user=primary).values('template_id')
+    TemplateFavorite.objects.filter(
+        user=secondary, template_id__in=primary_favorite_template_ids).delete()
+    TemplateFavorite.objects.filter(user=secondary).update(user=primary)
+
+
 def delete_trade_secrets_sessions_between(primary, secondary):
     Session = apps.get_model('trade_secrets.Session')
     Session.objects.filter(
@@ -196,6 +206,7 @@ MERGE_STEPS = [
     merge_manual_user_trophies,
     merge_tournament_admin_roles,
     merge_pod_player,
+    merge_trade_secrets_favorites,
     delete_trade_secrets_sessions_between,
 ]
 

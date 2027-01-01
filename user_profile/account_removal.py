@@ -26,6 +26,7 @@ DELETED_RELATIONS = {
     ('pmc.PlaygroupJoinRequest', 'user'),
     ('transporter_platform.PodPlayer', 'user'),
     ('tourney.TournamentAdmin', 'user'),
+    ('trade_secrets.TemplateFavorite', 'user'),
 }
 
 REPLACED_RELATIONS = {
