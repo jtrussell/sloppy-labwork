@@ -651,6 +651,10 @@ body:has(.mobile-nav-toggle:checked) {
   text-align: center;
 }
 
+.caption:has(img) {
+  margin-top: 0;
+}
+
 
 /* Markdown toc extension */
 .toctitle {
