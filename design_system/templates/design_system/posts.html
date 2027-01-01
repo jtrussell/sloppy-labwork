@@ -1,0 +1,40 @@
+{% extends "design_system/_base.html" %}
+{% load static %}
+{% load posts_extras %}
+
+{% block extra_head %}
+{{ block.super }}
+<link rel="stylesheet" href="{% static 'posts/detail.css' %}">
+{% endblock %}
+
+{% block gallery_content %}
+<section>
+  <h2>Overview</h2>
+  <p class="ds-lede">How to write posts. Each example shows the markdown you type beside the way it looks in a post.</p>
+</section>
+
+{% for group_title, examples in post_example_groups %}
+<section>
+  <h2>{{ group_title }}</h2>
+  {% for example in examples %}
+  <h3 class="ds-post-example__title">{{ example.title }}</h3>
+  {% if example.description %}<p>{{ example.description }}</p>{% endif %}
+  <div class="ds-example ds-post-example">
+    <div class="ds-post-example__source">
+      <span class="ds-theme-frame__label">You write</span>
+      <pre><code>{{ example.source }}</code></pre>
+    </div>
+    <div class="ds-post-example__result">
+      <span class="ds-theme-frame__label">You get</span>
+      <div class="posts-detail__content">{{ example.source|markdown|safe }}</div>
+    </div>
+  </div>
+  {% endfor %}
+</section>
+{% endfor %}
+
+<section>
+  <h2>What gets removed</h2>
+  <p>Scripts, embedded pages such as videos, and inline styles are removed when a post is shown. Link to a video instead of embedding it.</p>
+</section>
+{% endblock %}

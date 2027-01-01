@@ -5,7 +5,7 @@ from unittest.mock import patch
 from django.conf import settings
 
 from django import forms
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, User
 from django.template.loader import render_to_string
 from django.template import Context, Template, TemplateSyntaxError
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -62,6 +62,31 @@ class GalleryAccessTests(TestCase):
         self.client.force_login(user)
         response = self.client.get(reverse('design_system:index'))
         self.assertEqual(response.status_code, 403)
+
+    def test_post_author_can_view_only_the_posts_guide(self):
+        author = User.objects.create_user('author', password='password')
+        author.groups.add(Group.objects.get(name='Post authors'))
+        self.client.force_login(author)
+        response = self.client.get(reverse('design_system:section', args=['posts']))
+        self.assertContains(response, 'You write')
+        self.assertNotContains(response, reverse('design_system:section', args=['buttons']))
+        for url in (reverse('design_system:index'), reverse('design_system:section', args=['buttons'])):
+            self.assertEqual(self.client.get(url).status_code, 403, url)
+
+    def test_posts_guide_is_refused_to_other_visitors(self):
+        posts_guide_url = reverse('design_system:section', args=['posts'])
+        self.assertEqual(self.client.get(posts_guide_url).status_code, 403)
+        self.client.force_login(User.objects.create_user('player', password='password'))
+        self.assertEqual(self.client.get(posts_guide_url).status_code, 403)
+
+    def test_posts_guide_shows_markdown_beside_its_rendered_result(self):
+        self.client.force_login(User.objects.create_superuser('admin', password='password'))
+        response = self.client.get(reverse('design_system:section', args=['posts']))
+        self.assertContains(response, '**bold**')
+        self.assertContains(response, '<strong>bold</strong>')
+        for backdrop_class in ('img-on-white', 'img-on-light', 'img-on-dark'):
+            self.assertContains(response, '{: .' + backdrop_class + ' }')
+            self.assertContains(response, f'class="{backdrop_class}"')
 
     def test_superuser_can_view_every_section(self):
         user = User.objects.create_superuser('admin', password='password')

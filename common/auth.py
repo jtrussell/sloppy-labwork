@@ -26,12 +26,15 @@ def is_teammate(user):
     return discord_data.get('id') in _TEAMMATE_DISCORD_IDS
 
 
+def has_team_access(user):
+    return user.is_superuser or is_teammate(user)
+
+
 def teammate_required(view):
     def decorator(view_func):
         @wraps(view_func)
         def _wrapped_view(request, *args, **kwargs):
-            user = request.user
-            if not user.is_superuser and not is_teammate(user):
+            if not has_team_access(request.user):
                 raise PermissionDenied
             return view_func(request, *args, **kwargs)
         return _wrapped_view

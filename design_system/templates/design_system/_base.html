@@ -20,6 +20,7 @@
   </div>
 </header>
 
+{% if can_browse_gallery %}
 <nav class="ds-nav" aria-label="Design system sections">
   <div class="ds-nav__group">
     <a href="{% url 'design_system:index' %}" class="ds-nav__link"{% if not current_section %} aria-current="page"{% endif %}>Overview</a>
@@ -33,6 +34,7 @@
   </div>
   {% endfor %}
 </nav>
+{% endif %}
 
 {% block gallery_content %}{% endblock %}
 {% endblock %}

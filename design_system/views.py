@@ -1,12 +1,15 @@
+from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.http import Http404
 from django.shortcuts import render
 from django_htmx.http import reswap, retarget
 
-from common.auth import teammate_required
+from common.auth import has_team_access, teammate_required
+from posts.permissions import can_write_posts
 from user_profile.models import UserProfile
 
 from .forms import ComponentDemoForm, DialogDemoForm, invalid_component_demo_form
+from .post_examples import post_example_groups
 from .tokens import (
     derived_tokens, medium_breakpoint_tokens, read_tokens_stylesheet, root_tokens, theme_tokens, tokens_by_group
 )
@@ -31,6 +34,7 @@ SECTION_GROUPS = (
         ('theming', 'Theming'),
         ('layout', 'Layout & alignment'),
         ('patterns', 'Page patterns'),
+        ('posts', 'Posts'),
     )),
 )
 
@@ -58,13 +62,19 @@ def _navigation_context():
             'demo_counted_steps': DEMO_COUNTED_STEPS}
 
 
+def _posts_context():
+    return {'post_example_groups': post_example_groups()}
+
+
 SECTION_CONTEXT_BUILDERS = {
     'forms': _forms_context,
     'navigation': _navigation_context,
     'patterns': _navigation_context,
+    'posts': _posts_context,
 }
 
 SECTION_TITLES = {slug: title for _, sections in SECTION_GROUPS for slug, title in sections}
+POST_AUTHOR_SECTION = 'posts'
 
 
 def _themeable_token_rows(css):
@@ -101,14 +111,20 @@ def _gallery_context(section_slug=None):
 
 @teammate_required
 def index(request):
-    return render(request, 'design_system/index.html', _gallery_context())
+    return render(request, 'design_system/index.html', {**_gallery_context(), 'can_browse_gallery': True})
 
 
-@teammate_required
+def can_view_section(user, section_slug):
+    return has_team_access(user) or (section_slug == POST_AUTHOR_SECTION and can_write_posts(user))
+
+
 def section(request, section_slug):
+    if not can_view_section(request.user, section_slug):
+        raise PermissionDenied
     if section_slug not in SECTION_TITLES:
         raise Http404
     context = _gallery_context(section_slug)
+    context['can_browse_gallery'] = has_team_access(request.user)
     if section_slug in SECTION_CONTEXT_BUILDERS:
         context.update(SECTION_CONTEXT_BUILDERS[section_slug]())
     return render(request, f'design_system/{section_slug}.html', context)

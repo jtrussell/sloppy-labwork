@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="220" viewBox="0 0 520 220">
+  <g fill="none" stroke="#f4f1fa" stroke-width="4">
+    <rect x="20" y="60" width="120" height="90" rx="8"/>
+    <rect x="200" y="60" width="120" height="90" rx="8"/>
+    <rect x="380" y="60" width="120" height="90" rx="8"/>
+    <path d="M140 105h60M320 105h60"/>
+  </g>
+  <g fill="#f4f1fa" font-family="Arial, sans-serif" font-size="20" text-anchor="middle">
+    <text x="260" y="36" font-size="24">Match flow</text>
+    <text x="80" y="112">Submit</text>
+    <text x="260" y="112">Ban</text>
+    <text x="440" y="112">Play</text>
+  </g>
+  <circle cx="260" cy="185" r="14" fill="#facc15"/>
+</svg>

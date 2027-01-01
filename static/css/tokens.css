@@ -123,6 +123,11 @@
   --control-height-touch: var(--tap-target);
   --focus-offset: 2px;
 
+  /* --- Image backdrops (the same in every theme) --- */
+  --color-backdrop-white: #ffffff;
+  --color-backdrop-light: #faf8fb;
+  --color-backdrop-dark: #0e0c14;
+
   /* --- Transitions --- */
   --transition-quick: 120ms ease-out;
   --transition-default: 200ms ease-out;

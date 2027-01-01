@@ -7,6 +7,7 @@ from django.utils import timezone
 from django.views import View, generic
 from .forms import PostForm
 from .models import Post
+from .permissions import can_write_posts
 
 
 def redirect_to(request, url):
@@ -79,8 +80,7 @@ class MarkdownPreview(PermissionRequiredMixin, View):
     http_method_names = ['post']
 
     def has_permission(self):
-        user = self.request.user
-        return user.has_perm('posts.add_post') or user.has_perm('posts.change_post')
+        return can_write_posts(self.request.user)
 
     def post(self, request):
         return render(request, 'posts/partials/markdown-preview.html', {
