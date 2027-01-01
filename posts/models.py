@@ -9,6 +9,16 @@ STATUS = (
 )
 
 
+class PostQuerySet(models.QuerySet):
+    def visible_to(self, user):
+        if user.has_perm('posts.change_post'):
+            return self
+        published = models.Q(status=1)
+        if user.has_perm('posts.add_post'):
+            return self.filter(published | models.Q(author=user))
+        return self.filter(published)
+
+
 class Post(models.Model):
     title = models.CharField(max_length=200, unique=True)
     slug = models.SlugField(max_length=200, unique=True)
@@ -23,6 +33,8 @@ class Post(models.Model):
     published_on = models.DateTimeField()
     status = models.IntegerField(choices=STATUS, default=0)
 
+    objects = PostQuerySet.as_manager()
+
     class Meta:
         ordering = ['-published_on']
 
@@ -35,3 +47,12 @@ class Post(models.Model):
     @property
     def is_draft(self):
         return self.status == 0
+
+    def is_managed_by_its_author(self, user):
+        return self.author_id == user.pk and user.has_perm('posts.add_post')
+
+    def can_be_edited_by(self, user):
+        return user.has_perm('posts.change_post') or self.is_managed_by_its_author(user)
+
+    def can_be_deleted_by(self, user):
+        return user.has_perm('posts.delete_post') or self.is_managed_by_its_author(user)

@@ -17,16 +17,9 @@ def redirect_to(request, url):
     return redirect(url)
 
 
-def can_see_drafts(user):
-    return user.has_perm('posts.change_post')
-
-
 class VisiblePostsMixin:
     def get_queryset(self):
-        posts = Post.objects.select_related('author').order_by('-published_on')
-        if can_see_drafts(self.request.user):
-            return posts
-        return posts.filter(status=1)
+        return Post.objects.visible_to(self.request.user).select_related('author').order_by('-published_on')
 
 
 class PostList(VisiblePostsMixin, generic.ListView):
@@ -54,11 +47,13 @@ class PostCreate(PermissionRequiredMixin, generic.CreateView):
         return response
 
 
-class PostUpdate(PermissionRequiredMixin, generic.UpdateView):
-    permission_required = 'posts.change_post'
-    model = Post
+class PostUpdate(PermissionRequiredMixin, VisiblePostsMixin, generic.UpdateView):
     form_class = PostForm
     template_name = 'posts/form.html'
+
+    def has_permission(self):
+        user = self.request.user
+        return user.is_authenticated and self.get_object().can_be_edited_by(user)
 
     def form_valid(self, form):
         response = super().form_valid(form)
@@ -66,10 +61,12 @@ class PostUpdate(PermissionRequiredMixin, generic.UpdateView):
         return response
 
 
-class PostDelete(PermissionRequiredMixin, generic.DeleteView):
-    permission_required = 'posts.delete_post'
-    model = Post
+class PostDelete(PermissionRequiredMixin, VisiblePostsMixin, generic.DeleteView):
     http_method_names = ['post']
+
+    def has_permission(self):
+        user = self.request.user
+        return user.is_authenticated and self.get_object().can_be_deleted_by(user)
 
     def form_valid(self, form):
         post_title = self.object.title

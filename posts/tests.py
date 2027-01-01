@@ -1,9 +1,10 @@
-from django.contrib.auth.models import Permission, User
+from django.contrib.auth.models import Group, Permission, User
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from .models import Post
+from .templatetags.posts_extras import markdown
 
 
 FAST_PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
@@ -142,3 +143,116 @@ class PostEditingTests(PostTestCase):
         self.client.force_login(self.editor)
         response = self.client.post(reverse('posts-preview'), {'markdown': '  '})
         self.assertContains(response, 'Nothing to preview.')
+
+
+class PostAuthorTests(PostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.author.groups.add(Group.objects.get(name='Post authors'))
+        self.other_published = Post.objects.create(
+            title='Other Published', slug='other-published', author=self.editor,
+            content='Other body', published_on=timezone.now(), status=1)
+        self.other_draft = Post.objects.create(
+            title='Other Draft', slug='other-draft', author=self.editor,
+            content='Other draft body', published_on=timezone.now(), status=0)
+        self.client.force_login(self.author)
+
+    def post_data(self, **overrides):
+        return {
+            'title': 'Authored Post',
+            'slug': '',
+            'status': 0,
+            'published_on': '2026-10-01T12:00',
+            'content': 'Authored body',
+            **overrides,
+        }
+
+    def test_group_only_grants_adding_posts(self):
+        permissions = Group.objects.get(name='Post authors').permissions.all()
+        self.assertEqual(
+            [(permission.content_type.app_label, permission.codename) for permission in permissions],
+            [('posts', 'add_post')])
+
+    def test_author_creates_and_sees_own_draft(self):
+        response = self.client.post(reverse('posts-create'), self.post_data())
+        self.assertRedirects(response, reverse('posts-detail', args=['authored-post']))
+        self.assertEqual(Post.objects.get(slug='authored-post').author, self.author)
+
+    def test_author_edits_own_posts(self):
+        for slug in ('published-post', 'draft-post'):
+            self.assertEqual(self.client.get(reverse('posts-edit', args=[slug])).status_code, 200)
+        self.client.post(
+            reverse('posts-edit', args=['draft-post']),
+            self.post_data(title='Finished', slug='draft-post', status=1))
+        self.draft.refresh_from_db()
+        self.assertEqual((self.draft.title, self.draft.status), ('Finished', 1))
+
+    def test_author_deletes_own_post(self):
+        self.client.post(reverse('posts-delete', args=['published-post']))
+        self.assertFalse(Post.objects.filter(slug='published-post').exists())
+
+    def test_author_cannot_manage_posts_by_others(self):
+        edit_url = reverse('posts-edit', args=['other-published'])
+        self.assertEqual(self.client.get(edit_url).status_code, 403)
+        self.assertEqual(self.client.post(edit_url, self.post_data()).status_code, 403)
+        self.assertEqual(self.client.post(reverse('posts-delete', args=['other-published'])).status_code, 403)
+        self.other_published.refresh_from_db()
+        self.assertEqual(self.other_published.title, 'Other Published')
+
+    def test_drafts_by_others_are_not_found(self):
+        self.assertEqual(self.client.get(reverse('posts-detail', args=['other-draft'])).status_code, 404)
+        self.assertEqual(self.client.get(reverse('posts-edit', args=['other-draft'])).status_code, 404)
+        self.assertEqual(self.client.post(reverse('posts-delete', args=['other-draft'])).status_code, 404)
+        self.assertTrue(Post.objects.filter(slug='other-draft').exists())
+
+    def test_list_offers_actions_only_on_own_posts(self):
+        response = self.client.get(reverse('posts-list'))
+        self.assertContains(response, reverse('posts-create'))
+        self.assertContains(response, 'Draft Post')
+        self.assertNotContains(response, 'Other Draft')
+        for slug in ('published-post', 'draft-post'):
+            self.assertContains(response, reverse('posts-edit', args=[slug]))
+            self.assertContains(response, reverse('posts-delete', args=[slug]))
+        self.assertNotContains(response, reverse('posts-edit', args=['other-published']))
+        self.assertNotContains(response, reverse('posts-delete', args=['other-published']))
+
+    def test_removing_the_role_ends_management_but_keeps_posts(self):
+        self.author.groups.clear()
+        self.assertEqual(self.client.get(reverse('posts-create')).status_code, 403)
+        self.assertEqual(self.client.get(reverse('posts-edit', args=['published-post'])).status_code, 403)
+        self.assertEqual(self.client.post(reverse('posts-delete', args=['published-post'])).status_code, 403)
+        self.assertEqual(self.client.get(reverse('posts-detail', args=['draft-post'])).status_code, 404)
+        response = self.client.get(reverse('posts-detail', args=['published-post']))
+        self.assertContains(response, 'Published body')
+        self.assertNotContains(response, 'Edit post')
+
+    def test_signed_out_authors_are_sent_to_log_in(self):
+        self.client.logout()
+        edit_url = reverse('posts-edit', args=['draft-post'])
+        response = self.client.get(edit_url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(f'next={edit_url}', response['Location'])
+
+
+class PostMarkdownTests(PostTestCase):
+    def test_unsafe_html_is_removed(self):
+        rendered = markdown(
+            '<script>alert(1)</script>\n\n<img src="x" onerror="alert(1)">\n\n'
+            '[click](javascript:alert(1))\n\n<button hx-get="/@me/">Go</button>\n\n'
+            'Text\n{: onclick="alert(1)" }')
+        for unsafe in ('<script', 'alert(1)</', 'onerror', 'javascript:', 'hx-get', 'onclick'):
+            self.assertNotIn(unsafe, rendered)
+
+    def test_formatting_used_by_posts_is_kept(self):
+        rendered = markdown(
+            '[TOC]\n\n## Setup\n\nA tip\n{: .note }\n\n![Deck](https://example.com/a.png)\n\n'
+            '```python\nx = 1\n```')
+        for kept in ('class="toc"', 'href="#setup"', '<h2 id="setup">', '<p class="note">',
+                     '<img alt="Deck" src="https://example.com/a.png">', 'class="language-python"'):
+            self.assertIn(kept, rendered)
+
+    def test_post_page_shows_sanitized_content(self):
+        self.published.content = 'Hello <script>alert("gotcha")</script>'
+        self.published.save()
+        response = self.client.get(reverse('posts-detail', args=['published-post']))
+        self.assertNotContains(response, 'gotcha')
